@@ -128,10 +128,12 @@ mod tests {
     // 自动备份使用进程级 try_lock；真正投递备份的维护测试须串行。
     static BACKUP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// 维护任务只会删除消息，其余能力在测试中一律拒绝。
+    /// 默认只删除消息；备份回归可显式收集本地快照，不访问网络或 Telegram。
     #[derive(Default)]
     struct DeleteOnlyTg {
         deleted: std::sync::Mutex<Vec<i64>>,
+        backups: std::sync::Mutex<Vec<Vec<u8>>>,
+        allow_backup: bool,
     }
 
     #[async_trait::async_trait]
@@ -141,9 +143,23 @@ mod tests {
             _: &str,
             _: Option<String>,
             _: Option<&bytes::Bytes>,
-            _: &UploadBody,
+            body: &UploadBody,
         ) -> AppResult<TgMessage> {
-            Err(AppError::Telegram("维护测试不上传".into()))
+            if !self.allow_backup {
+                return Err(AppError::Telegram("维护测试不上传".into()));
+            }
+            let bytes = match body {
+                UploadBody::Memory(bytes) => bytes.to_vec(),
+                UploadBody::TempFile { file, .. } => std::fs::read(file.path())?,
+            };
+            assert_eq!(bytes.len() as u64, body.len());
+            let mut backups = self.backups.lock().unwrap();
+            backups.push(bytes);
+            Ok(TgMessage {
+                message_id: backups.len() as i64,
+                file_id: format!("backup-{}", backups.len()),
+                thumbnail_file_id: None,
+            })
         }
         async fn delete_message(&self, message_id: i64) -> AppResult<()> {
             self.deleted.lock().unwrap().push(message_id);
@@ -167,12 +183,17 @@ mod tests {
         vfs: Vfs,
         runtime: Arc<Runtime>,
         target: i64,
+        tg: Arc<DeleteOnlyTg>,
         /// 直连同一个 SQLite 文件，用于把时间戳改到过去以模拟“超期”。
         raw: sqlx::SqlitePool,
         _dir: tempfile::TempDir,
     }
 
     async fn fixture() -> Fixture {
+        fixture_with_backups(false).await
+    }
+
+    async fn fixture_with_backups(allow_backup: bool) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hk.db");
         let db_path = path.to_str().unwrap().to_string();
@@ -180,9 +201,9 @@ mod tests {
         let env = Arc::new(Config {
             proxy: crate::proxy::ProxyConfig::default(),
             listen: "127.0.0.1:0".parse().unwrap(),
-            bot_token: String::new(),
+            bot_token: if allow_backup { "1:hk" } else { "" }.into(),
             upload_bot_tokens: vec![],
-            chat_id: String::new(),
+            chat_id: if allow_backup { "-1" } else { "" }.into(),
             api_base: "https://api.example.invalid".into(),
             chunk_size: 1024 * 1024,
             upload_concurrency: 1,
@@ -199,16 +220,20 @@ mod tests {
             telegram_api_hash: String::new(),
             send_video: false,
         });
-        let cfg = RuntimeCfg::load(&db, &env).await.unwrap();
+        let mut cfg = RuntimeCfg::load(&db, &env).await.unwrap();
         let target = db
             .ensure_storage_target("https://api.example.invalid", "1:hk", "-1")
             .await
             .unwrap()
             .id;
-        let tg = Arc::new(TgRegistry::with_client(
-            target,
-            Arc::new(DeleteOnlyTg::default()),
-        ));
+        if allow_backup {
+            cfg.storage_target_id = Some(target);
+        }
+        let tg_api = Arc::new(DeleteOnlyTg {
+            allow_backup,
+            ..Default::default()
+        });
+        let tg = Arc::new(TgRegistry::with_client(target, tg_api.clone()));
         let knobs = Arc::new(UploadKnobs::new(1024 * 1024, env.tmp_dir.clone(), 1, false));
         let uploader = Uploader::new(tg.clone(), db.clone(), knobs.clone(), 1024 * 1024);
         let auth = Arc::new(
@@ -224,6 +249,7 @@ mod tests {
             vfs: Vfs { db, tg, uploader },
             runtime,
             target,
+            tg: tg_api,
             raw,
             _dir: dir,
         }
@@ -581,6 +607,127 @@ mod tests {
             "基准缺失的渠道视为已变化，必须投递"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_backup_skips_unchanged_application_database_and_detects_wal_writes() {
+        use crate::apps::backend_system;
+        use sqlx::Connection;
+
+        let _guard = BACKUP_TEST_LOCK.lock().await;
+        let f = fixture_with_backups(true).await;
+        let db = &f.vfs.db;
+        db.setting_set("extra.backup_auto", "1").await.unwrap();
+        db.setting_set("extra.backup_skip_if_unchanged", "1")
+            .await
+            .unwrap();
+
+        // 只创建本地应用库，不启动应用后端，也不连接任何远端服务。
+        let identity = backend_system::identity(db, "backup-app").await.unwrap();
+        let app_dir = backend_system::prepare_layout(
+            &f._dir.path().join("apps-v1/data"),
+            "backup-app",
+            identity,
+        )
+        .unwrap();
+        let app_path = app_dir.join("state/app.sqlite3");
+        let mut app = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&app_path)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .pragma("wal_autocheckpoint", "0"),
+        )
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE fixture (value TEXT NOT NULL)")
+            .execute(&mut app)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fixture VALUES ('original')")
+            .execute(&mut app)
+            .await
+            .unwrap();
+        let revision = db.data_revision().await.unwrap();
+
+        // 首次必须拿到备份；投递替身只读取本地临时文件。
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 1);
+        assert_eq!(db.data_revision().await.unwrap(), revision);
+
+        // 无新增文件，仅有收件、会话和维护日志变化，24 小时后应跳过。
+        for key in [
+            "extra.inbox_offset.1",
+            "mtproto.session.1",
+            "extra.seen_chats",
+        ] {
+            db.setting_set(key, "runtime noise").await.unwrap();
+        }
+        db.append_backend_log("info", "维护", "没有新增文件")
+            .await
+            .unwrap();
+        let expired = (now_ts() - 25 * 3600).to_string();
+        db.setting_set("extra.backup_telegram_last_ts", &expired)
+            .await
+            .unwrap();
+        let logs_before = f.logs().await;
+        assert_eq!(db.data_revision().await.unwrap(), revision);
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(
+            f.tg.backups.lock().unwrap().len(),
+            1,
+            "应用库存在但内容未变时不应重复备份"
+        );
+        assert_eq!(f.logs().await, logs_before);
+
+        // 基准保存在 SQLite，重新开库后仍能跳过，不依赖内存状态。
+        let mut reopened = f.vfs.clone();
+        reopened.db = Db::open(&f.runtime.env.db_path).await.unwrap();
+        tick(&reopened, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 1);
+        reopened.db.close().await;
+
+        // 应用的真实写入只落在 WAL；主库 revision 和应用 .sqlite3 文件均未变。
+        let main_bytes = std::fs::read(&app_path).unwrap();
+        sqlx::query("UPDATE fixture SET value = 'changed in WAL'")
+            .execute(&mut app)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&app_path).unwrap(), main_bytes);
+        assert_eq!(db.data_revision().await.unwrap(), revision);
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(
+            f.tg.backups.lock().unwrap().len(),
+            2,
+            "应用业务数据变化时不能只按主库修订号跳过"
+        );
+
+        // 成功后以实际快照更新基准，下一天再次无变化则继续跳过。
+        db.setting_set("extra.backup_telegram_last_ts", &expired)
+            .await
+            .unwrap();
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 2);
+        app.close().await.unwrap();
+
+        // 关闭连接触发 WAL checkpoint 不改变业务内容，不应误判为新的变化。
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 2);
+
+        // 主库未变时，应用库从存在到缺失、再出现也必须分别更新备份。
+        let saved = app_dir.join("saved.sqlite3");
+        std::fs::rename(&app_path, &saved).unwrap();
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 3);
+        db.setting_set("extra.backup_telegram_last_ts", &expired)
+            .await
+            .unwrap();
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 3);
+        std::fs::rename(&saved, &app_path).unwrap();
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 4);
+        assert_eq!(db.data_revision().await.unwrap(), revision);
     }
 
     #[tokio::test]

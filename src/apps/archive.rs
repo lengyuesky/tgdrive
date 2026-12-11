@@ -66,19 +66,37 @@ async fn blob(path: &Path) -> PlatformResult<Blob> {
         sha256: crate::engine::upload::to_hex(&sha.finalize()),
     })
 }
-pub(crate) async fn has_databases(db: &Db, db_path: &str) -> PlatformResult<bool> {
-    let ids: Vec<String> = sqlx::query_scalar("SELECT app_id FROM app_runtime_identities")
-        .fetch_all(&db.pool)
-        .await?;
-    Ok(ids.into_iter().any(|id| {
-        valid_app_id(&id)
-            && std::fs::symlink_metadata(
-                data_root(db_path)
-                    .join(id)
-                    .join(tgdrive_contract::manifest::DATABASE_RELATIVE_PATH),
-            )
-            .is_ok()
-    }))
+fn apps_digest(apps: &BTreeMap<String, Option<Blob>>) -> PlatformResult<Option<String>> {
+    if apps.is_empty() {
+        return Ok(None);
+    }
+    // 有序命名空间及数据库的存在性、长度、摘要都纳入，新增/删除应用库也算变化。
+    let digest = Sha256::digest(serde_json::to_vec(apps)?);
+    Ok(Some(crate::engine::upload::to_hex(&digest)))
+}
+async fn snapshot_database(
+    db: &Db,
+    db_path: &str,
+    id: &str,
+    destination: &Path,
+) -> PlatformResult<Option<Blob>> {
+    if super::snapshot::snapshot(db, id, &data_root(db_path).join(id), destination).await? {
+        Ok(Some(blob(destination).await?))
+    } else {
+        Ok(None)
+    }
+}
+/// 比较在线应用库的一致快照；不能裸读 .sqlite3，否则会漏掉尚未 checkpoint 的 WAL。
+/// 与实际归档共用摘要规则，基准只代表已经成功投递的应用数据。
+pub(crate) async fn database_digest(db: &Db, db_path: &str) -> PlatformResult<Option<String>> {
+    let staging = tempfile::tempdir()?;
+    let mut apps = BTreeMap::new();
+    for id in namespaces(Path::new(db_path)).await? {
+        let path = staging.path().join(format!("{id}.sqlite3"));
+        let data = snapshot_database(db, db_path, &id, &path).await?;
+        apps.insert(id, data);
+    }
+    apps_digest(&apps)
 }
 async fn namespaces(main: &Path) -> PlatformResult<BTreeSet<String>> {
     use sqlx::Connection;
@@ -139,8 +157,7 @@ pub(crate) async fn snapshot_apps(
             ));
         }
         let path = output.join(format!("{id}.sqlite3"));
-        let exists =
-            super::snapshot::snapshot(db, &id, &data_root(db_path).join(&id), &path).await?;
+        let data = snapshot_database(db, db_path, &id, &path).await?;
         let after: Option<String> =
             sqlx::query_scalar("SELECT generation FROM app_installations WHERE id=?")
                 .bind(&id)
@@ -152,14 +169,7 @@ pub(crate) async fn snapshot_apps(
                 "应用安装轮次在快照期间改变",
             ));
         }
-        apps.insert(
-            id,
-            if exists {
-                Some(blob(&path).await?)
-            } else {
-                None
-            },
-        );
+        apps.insert(id, data);
     }
     let manifest = Manifest {
         format: 1,
@@ -174,11 +184,12 @@ pub(crate) async fn create(
     db_path: &str,
     main: &Path,
     destination: &Path,
-) -> PlatformResult<()> {
+) -> PlatformResult<Option<String>> {
     let staging = tempfile::tempdir()?;
     snapshot_apps(db, db_path, main, staging.path()).await?;
     let manifest: Manifest =
         serde_json::from_slice(&std::fs::read(staging.path().join("manifest.json"))?)?;
+    let digest = apps_digest(&manifest.apps)?;
     let mut total = manifest.host.size.0;
     for value in manifest.apps.values().flatten() {
         total = total.checked_add(value.size.0).ok_or_else(failure)?;
@@ -211,7 +222,7 @@ pub(crate) async fn create(
     })
     .await
     .map_err(|_| failure())??;
-    Ok(())
+    Ok(digest)
 }
 fn append(
     archive: &mut tar::Builder<std::fs::File>,

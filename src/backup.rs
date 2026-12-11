@@ -61,7 +61,7 @@ impl Destination {
         }
     }
 
-    /// 「无变化跳过」的基准：该渠道上次成功备份时的用户数据修订号。
+    /// 「无变化跳过」的基准：该渠道上次成功备份的主库修订号与应用库摘要。
     /// 按渠道独立记录，失败渠道不会拖累健康渠道的跳过判定。
     fn revision_key(self) -> &'static str {
         match self {
@@ -133,6 +133,15 @@ struct Snapshot {
     /// 快照生成时的用户数据修订号；快照期间的并发写入留在主库，
     /// 次日比对不相等会再补备一份，宁多勿漏。
     revision: i64,
+    /// 实际归档中应用库的一致快照摘要，不含主库的运行时状态或备份时间。
+    apps_digest: Option<String>,
+}
+
+fn backup_revision(revision: i64, apps_digest: Option<&str>) -> String {
+    match apps_digest {
+        Some(digest) => format!("{revision}:{digest}"),
+        None => revision.to_string(),
+    }
 }
 
 /// 一次数据库备份可能对应多条 Telegram 分块消息。
@@ -224,37 +233,44 @@ pub async fn automatic_if_due(
             .map(|timestamp| now.saturating_sub(timestamp) >= BACKUP_INTERVAL_SECS)
             .unwrap_or(true)
     };
-    // 「无变化跳过」：修订号与该渠道上次成功备份一致则本轮不投递。
-    // 基准键在排除清单里，备份写它不会自增修订号；stored 为 None（从未成功
-    // 备份过，含老库升级与新启用渠道）视为已变化，保证先拿到一份完整备份。
-    // 与各渠道自己的基准比较，失败渠道不会拖累健康渠道的跳过判定。
-    let has_app_database = crate::apps::archive::has_databases(&vfs.db, &runtime.env.db_path)
+    let mut selection = Selection {
+        telegram: extras.backup_telegram_enabled && due(last.telegram),
+        webdav: extras.backup_webdav_enabled && due(last.webdav),
+        s3: extras.backup_s3_enabled && due(last.s3),
+    };
+    if !selection.any() {
+        return Ok(None);
+    }
+    if extras.backup_skip_if_unchanged {
+        // 主库修订号排除运行噪声；应用 schema 由应用管理，另比对一致快照摘要。
+        // 不能仅因应用库存在就判为变化，也不能只比较主库而漏掉应用的 WAL 写入。
+        let revision = vfs.db.data_revision().await?;
+        // 在线快照 future 含大缓冲区，装箱避免维护任务栈上累积。
+        let apps_digest = Box::pin(crate::apps::archive::database_digest(
+            &vfs.db,
+            &runtime.env.db_path,
+        ))
         .await
-        .map_err(crate::error::AppError::from)?;
-    let unchanged = |destination: Destination| async move {
-        // 应用 schema 由应用管理，没有宿主修订号；不能只凭主库无变化漏备业务库。
-        if has_app_database {
-            return Ok(false);
+        .map_err(AppError::from)?;
+        let current = backup_revision(revision, apps_digest.as_deref());
+        // 基准仍使用被触发器排除的渠道独立键；缺失或不一致则必须先成功备份。
+        for (selected, destination) in [
+            (&mut selection.telegram, Destination::Telegram),
+            (&mut selection.webdav, Destination::Webdav),
+            (&mut selection.s3, Destination::S3),
+        ] {
+            if *selected
+                && vfs
+                    .db
+                    .setting_get(destination.revision_key())
+                    .await?
+                    .as_deref()
+                    == Some(current.as_str())
+            {
+                *selected = false;
+            }
         }
-        let current = vfs.db.data_revision().await?;
-        setting_i64(&vfs.db, destination.revision_key())
-            .await
-            .map(|stored| stored == Some(current))
-    };
-    let skip_unchanged = if extras.backup_skip_if_unchanged {
-        [
-            unchanged(Destination::Telegram).await?,
-            unchanged(Destination::Webdav).await?,
-            unchanged(Destination::S3).await?,
-        ]
-    } else {
-        [false, false, false]
-    };
-    let selection = Selection {
-        telegram: extras.backup_telegram_enabled && due(last.telegram) && !skip_unchanged[0],
-        webdav: extras.backup_webdav_enabled && due(last.webdav) && !skip_unchanged[1],
-        s3: extras.backup_s3_enabled && due(last.s3) && !skip_unchanged[2],
-    };
+    }
     if !selection.any() {
         return Ok(None);
     }
@@ -295,7 +311,7 @@ async fn backup_selected(
         .try_lock()
         .map_err(|_| AppError::Conflict("备份或恢复任务正在运行".into()))?;
     vfs.db.require_background_enabled()?;
-    let snapshot = create_snapshot(vfs, runtime, Some(extras)).await?;
+    let snapshot = Box::pin(create_snapshot(vfs, runtime, Some(extras))).await?;
     let proxy = runtime.current().proxy.clone();
     let _proxy_snapshot = crate::proxy::ProxySnapshot::new(proxy.clone())?;
 
@@ -420,7 +436,7 @@ async fn create_snapshot(
         prepare_inbox_snapshot(path_str).await?;
     }
     let path = temp_dir.path().join("snapshot.tar");
-    crate::apps::archive::create(&vfs.db, &runtime.env.db_path, &main, &path)
+    let apps_digest = crate::apps::archive::create(&vfs.db, &runtime.env.db_path, &main, &path)
         .await
         .map_err(crate::error::AppError::from)?;
     tokio::fs::remove_file(&main).await?;
@@ -451,6 +467,7 @@ async fn create_snapshot(
         name,
         ts,
         revision,
+        apps_digest,
     })
 }
 
@@ -605,8 +622,9 @@ pub(crate) async fn prepare_inbox_snapshot(path: &str) -> AppResult<()> {
 }
 
 async fn mark_success(db: &Db, destination: Destination, snapshot: &Snapshot) -> AppResult<()> {
-    // 修订号基准随渠道各自记录；写入失败时下轮比对不相等，会再备一次，自愈。
-    db.setting_set(destination.revision_key(), &snapshot.revision.to_string())
+    // 基准取实际归档的主库修订号和应用库摘要，不取上传完成时可能已变化的在线数据。
+    let revision = backup_revision(snapshot.revision, snapshot.apps_digest.as_deref());
+    db.setting_set(destination.revision_key(), &revision)
         .await?;
     db.setting_set(destination.last_key(), &snapshot.ts.to_string())
         .await
@@ -1310,6 +1328,7 @@ mod tests {
             name: "tgdrive-backup-test.db".into(),
             ts: 1_786_492_800,
             revision: 0,
+            apps_digest: None,
         }
     }
 
