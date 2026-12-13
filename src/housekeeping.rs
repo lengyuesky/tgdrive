@@ -580,15 +580,18 @@ mod tests {
         f.vfs.mkdir("/新目录").await.unwrap();
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(puts.lock().unwrap().len(), 2);
-        let after = f.vfs.db.data_revision().await.unwrap().to_string();
+        let after = f.vfs.db.data_revision().await.unwrap();
+        let stored = f
+            .vfs
+            .db
+            .setting_get("extra.backup_s3_data_revision")
+            .await
+            .unwrap()
+            .unwrap();
+        let baseline: serde_json::Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(
-            f.vfs
-                .db
-                .setting_get("extra.backup_s3_data_revision")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(after.as_str()),
+            baseline["revision"].as_i64(),
+            Some(after),
             "变化后应把基准更新到最新修订号"
         );
 
@@ -648,12 +651,32 @@ mod tests {
             .execute(&mut app)
             .await
             .unwrap();
+        let stable_identity = backend_system::identity(db, "stable-app").await.unwrap();
+        let stable_dir = backend_system::prepare_layout(
+            &f._dir.path().join("apps-v1/data"),
+            "stable-app",
+            stable_identity,
+        )
+        .unwrap();
+        let mut stable = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(stable_dir.join("state/app.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE fixture (value TEXT NOT NULL)")
+            .execute(&mut stable)
+            .await
+            .unwrap();
+        stable.close().await.unwrap();
         let revision = db.data_revision().await.unwrap();
 
         // 首次必须拿到备份；投递替身只读取本地临时文件。
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(f.tg.backups.lock().unwrap().len(), 1);
         assert_eq!(db.data_revision().await.unwrap(), revision);
+        assert!(f.logs().await.iter().any(|log| log.contains("无可比基准")));
 
         // 无新增文件，仅有收件、会话和维护日志变化，24 小时后应跳过。
         for key in [
@@ -701,6 +724,14 @@ mod tests {
             2,
             "应用业务数据变化时不能只按主库修订号跳过"
         );
+        let logs = f.logs().await;
+        let reason = logs
+            .iter()
+            .find(|log| log.contains("应用库摘要变化"))
+            .unwrap();
+        assert!(reason.ends_with("应用库摘要变化：backup-app"), "{reason}");
+        assert!(!reason.contains("主库 revision"), "{reason}");
+        assert!(!reason.contains("stable-app"), "{reason}");
 
         // 成功后以实际快照更新基准，下一天再次无变化则继续跳过。
         db.setting_set("extra.backup_telegram_last_ts", &expired)
@@ -728,6 +759,20 @@ mod tests {
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(f.tg.backups.lock().unwrap().len(), 4);
         assert_eq!(db.data_revision().await.unwrap(), revision);
+
+        db.setting_set("extra.backup_telegram_last_ts", &expired)
+            .await
+            .unwrap();
+        f.vfs.mkdir("/host-change").await.unwrap();
+        let after = db.data_revision().await.unwrap();
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 5);
+        assert!(
+            f.logs()
+                .await
+                .iter()
+                .any(|log| { log.ends_with(&format!("主库 revision {revision} → {after}")) })
+        );
     }
 
     #[tokio::test]

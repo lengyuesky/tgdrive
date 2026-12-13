@@ -12,10 +12,15 @@ use tgdrive_contract::{ByteCount, error_code, validation::*};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_APPS: usize = 4096;
-#[derive(Clone, Serialize, Deserialize)]
-struct Blob {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Blob {
     size: ByteCount,
     sha256: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DatabaseDigests {
+    pub digest: Option<String>,
+    pub apps: BTreeMap<String, Option<Blob>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Manifest {
@@ -66,13 +71,19 @@ async fn blob(path: &Path) -> PlatformResult<Blob> {
         sha256: crate::engine::upload::to_hex(&sha.finalize()),
     })
 }
-fn apps_digest(apps: &BTreeMap<String, Option<Blob>>) -> PlatformResult<Option<String>> {
-    if apps.is_empty() {
-        return Ok(None);
-    }
+fn apps_digest(apps: &BTreeMap<String, Option<Blob>>) -> PlatformResult<DatabaseDigests> {
     // 有序命名空间及数据库的存在性、长度、摘要都纳入，新增/删除应用库也算变化。
-    let digest = Sha256::digest(serde_json::to_vec(apps)?);
-    Ok(Some(crate::engine::upload::to_hex(&digest)))
+    let digest = if apps.is_empty() {
+        None
+    } else {
+        Some(crate::engine::upload::to_hex(&Sha256::digest(
+            serde_json::to_vec(apps)?,
+        )))
+    };
+    Ok(DatabaseDigests {
+        digest,
+        apps: apps.clone(),
+    })
 }
 async fn snapshot_database(
     db: &Db,
@@ -88,7 +99,7 @@ async fn snapshot_database(
 }
 /// 比较在线应用库的一致快照；不能裸读 .sqlite3，否则会漏掉尚未 checkpoint 的 WAL。
 /// 与实际归档共用摘要规则，基准只代表已经成功投递的应用数据。
-pub(crate) async fn database_digest(db: &Db, db_path: &str) -> PlatformResult<Option<String>> {
+pub(crate) async fn database_digest(db: &Db, db_path: &str) -> PlatformResult<DatabaseDigests> {
     let staging = tempfile::tempdir()?;
     let mut apps = BTreeMap::new();
     for id in namespaces(Path::new(db_path)).await? {
@@ -184,7 +195,7 @@ pub(crate) async fn create(
     db_path: &str,
     main: &Path,
     destination: &Path,
-) -> PlatformResult<Option<String>> {
+) -> PlatformResult<DatabaseDigests> {
     let staging = tempfile::tempdir()?;
     snapshot_apps(db, db_path, main, staging.path()).await?;
     let manifest: Manifest =

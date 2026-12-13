@@ -13,6 +13,7 @@ pub(crate) struct CursorData {
     pub app: String,
     pub generation: String,
     pub scope: Option<String>,
+    /// 普通分页短期有效；变更游标不设时限，由日志位置、epoch 和安装/授权判定有效性。
     pub expires_at: Option<i64>,
     pub binding: String,
     pub position: serde_json::Value,
@@ -122,4 +123,45 @@ pub(crate) fn binding<T: Serialize>(request: &T) -> PlatformResult<String> {
     Ok(crate::engine::upload::to_hex(&Sha256::digest(
         serde_json::to_vec(request)?,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeless_change_cursors_roundtrip_stably_but_page_cursors_still_expire() {
+        let codec = CursorCodec::new(
+            "test-key".into(),
+            std::sync::Arc::new(vec!["test-key".into()]),
+        );
+        let mut data = CursorData {
+            kind: "changes".into(),
+            app: "test-app".into(),
+            generation: "generation".into(),
+            scope: Some("scope".into()),
+            expires_at: None,
+            binding: String::new(),
+            position: serde_json::json!(42),
+            scan: None,
+            epoch: Some("epoch".into()),
+            high_water: None,
+        };
+        let token = codec.encode(&data).unwrap();
+        let decoded = codec.decode(&token).unwrap();
+        assert_eq!(decoded.expires_at, None);
+        assert_eq!(codec.encode(&decoded).unwrap(), token);
+
+        data.kind = "query".into();
+        data.expires_at = Some(now().0 - 1);
+        assert_eq!(
+            codec
+                .decode(&codec.encode(&data).unwrap())
+                .unwrap_err()
+                .code,
+            error_code::CURSOR_EXPIRED
+        );
+        data.expires_at = Some(now().0 + 60_000);
+        assert!(codec.decode(&codec.encode(&data).unwrap()).is_ok());
+    }
 }

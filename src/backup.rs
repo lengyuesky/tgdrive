@@ -130,17 +130,44 @@ struct Snapshot {
     len: u64,
     name: String,
     ts: i64,
-    /// 快照生成时的用户数据修订号；快照期间的并发写入留在主库，
-    /// 次日比对不相等会再补备一份，宁多勿漏。
-    revision: i64,
-    /// 实际归档中应用库的一致快照摘要，不含主库的运行时状态或备份时间。
-    apps_digest: Option<String>,
+    /// 实际归档覆盖的主库修订号与应用库一致快照摘要；并发写入留待次日补备。
+    revision: BackupRevision,
 }
 
-fn backup_revision(revision: i64, apps_digest: Option<&str>) -> String {
-    match apps_digest {
-        Some(digest) => format!("{revision}:{digest}"),
-        None => revision.to_string(),
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupRevision {
+    revision: i64,
+    apps: crate::apps::archive::DatabaseDigests,
+}
+
+impl BackupRevision {
+    fn change_reason(&self, baseline: Option<&str>) -> Option<String> {
+        let baseline = baseline.and_then(|value| serde_json::from_str::<Self>(value).ok());
+        let Some(baseline) = baseline else {
+            return Some("无可比基准，先备份一次".into());
+        };
+        let mut reasons = Vec::new();
+        if baseline.revision != self.revision {
+            reasons.push(format!(
+                "主库 revision {} → {}",
+                baseline.revision, self.revision
+            ));
+        }
+        if baseline.apps != self.apps {
+            let ids = baseline
+                .apps
+                .apps
+                .keys()
+                .chain(self.apps.apps.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter(|id| baseline.apps.apps.get(*id) != self.apps.apps.get(*id))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            reasons.push(format!("应用库摘要变化：{ids}"));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("；"))
     }
 }
 
@@ -252,22 +279,28 @@ pub async fn automatic_if_due(
         ))
         .await
         .map_err(AppError::from)?;
-        let current = backup_revision(revision, apps_digest.as_deref());
+        let current = BackupRevision {
+            revision,
+            apps: apps_digest,
+        };
         // 基准仍使用被触发器排除的渠道独立键；缺失或不一致则必须先成功备份。
         for (selected, destination) in [
             (&mut selection.telegram, Destination::Telegram),
             (&mut selection.webdav, Destination::Webdav),
             (&mut selection.s3, Destination::S3),
         ] {
-            if *selected
-                && vfs
-                    .db
-                    .setting_get(destination.revision_key())
-                    .await?
-                    .as_deref()
-                    == Some(current.as_str())
-            {
+            if !*selected {
+                continue;
+            }
+            let baseline = vfs.db.setting_get(destination.revision_key()).await?;
+            let Some(reason) = current.change_reason(baseline.as_deref()) else {
                 *selected = false;
+                continue;
+            };
+            let message = format!("数据库自动备份（{}）：{reason}", destination.label());
+            tracing::info!("{message}");
+            if let Err(error) = vfs.db.append_backend_log("info", "备份", &message).await {
+                tracing::warn!("记录备份日志失败: {error}");
             }
         }
     }
@@ -466,8 +499,10 @@ async fn create_snapshot(
         len,
         name,
         ts,
-        revision,
-        apps_digest,
+        revision: BackupRevision {
+            revision,
+            apps: apps_digest,
+        },
     })
 }
 
@@ -623,7 +658,7 @@ pub(crate) async fn prepare_inbox_snapshot(path: &str) -> AppResult<()> {
 
 async fn mark_success(db: &Db, destination: Destination, snapshot: &Snapshot) -> AppResult<()> {
     // 基准取实际归档的主库修订号和应用库摘要，不取上传完成时可能已变化的在线数据。
-    let revision = backup_revision(snapshot.revision, snapshot.apps_digest.as_deref());
+    let revision = serde_json::to_string(&snapshot.revision).map_err(anyhow::Error::from)?;
     db.setting_set(destination.revision_key(), &revision)
         .await?;
     db.setting_set(destination.last_key(), &snapshot.ts.to_string())
@@ -1277,6 +1312,66 @@ mod tests {
     use axum::http::{HeaderMap, Method, StatusCode};
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn backup_revision_reports_main_and_only_changed_application_ids() {
+        let baseline = serde_json::json!({
+            "revision": 3,
+            "apps": {
+                "digest": "before",
+                "apps": {
+                    "removed-app": null,
+                    "shared-app": {"size": "1", "sha256": "before"},
+                    "stable-app": null
+                }
+            }
+        });
+        let current: BackupRevision = serde_json::from_value(serde_json::json!({
+            "revision": 4,
+            "apps": {
+                "digest": "after",
+                "apps": {
+                    "new-app": null,
+                    "shared-app": {"size": "2", "sha256": "after"},
+                    "stable-app": null
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            current
+                .change_reason(Some(&baseline.to_string()))
+                .as_deref(),
+            Some("主库 revision 3 → 4；应用库摘要变化：new-app, removed-app, shared-app")
+        );
+        assert_eq!(
+            current.change_reason(Some(&serde_json::to_string(&current).unwrap())),
+            None
+        );
+        let mut main_only = baseline.clone();
+        main_only["revision"] = serde_json::json!(4);
+        let main_only: BackupRevision = serde_json::from_value(main_only).unwrap();
+        assert_eq!(
+            main_only
+                .change_reason(Some(&baseline.to_string()))
+                .as_deref(),
+            Some("主库 revision 3 → 4")
+        );
+    }
+
+    #[test]
+    fn backup_revision_without_structured_baseline_requires_one_backup() {
+        let current = BackupRevision {
+            revision: 3,
+            apps: Default::default(),
+        };
+        for baseline in [None, Some("3"), Some("3:old-digest"), Some("invalid")] {
+            assert_eq!(
+                current.change_reason(baseline).as_deref(),
+                Some("无可比基准，先备份一次")
+            );
+        }
+    }
+
     #[derive(Debug)]
     struct CapturedRequest {
         method: Method,
@@ -1327,8 +1422,10 @@ mod tests {
             len: data.len() as u64,
             name: "tgdrive-backup-test.db".into(),
             ts: 1_786_492_800,
-            revision: 0,
-            apps_digest: None,
+            revision: BackupRevision {
+                revision: 0,
+                apps: Default::default(),
+            },
         }
     }
 
@@ -1844,14 +1941,16 @@ mod tests {
         server.abort();
 
         // 成功渠道记录了基准；失败渠道不记录，重试轮不会被 skip 阻断。
-        assert_eq!(
-            setting_i64(&db, Destination::Webdav.revision_key())
+        let baseline: BackupRevision = serde_json::from_str(
+            &db.setting_get(Destination::Webdav.revision_key())
                 .await
+                .unwrap()
                 .unwrap(),
-            Some(0)
-        );
+        )
+        .unwrap();
+        assert_eq!(baseline.revision, 0);
         assert_eq!(
-            setting_i64(&db, Destination::S3.revision_key())
+            db.setting_get(Destination::S3.revision_key())
                 .await
                 .unwrap(),
             None,

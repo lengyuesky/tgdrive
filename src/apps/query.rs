@@ -239,7 +239,8 @@ pub(crate) async fn checkpoint(
         app: app.id.clone(),
         generation: app.generation.clone(),
         scope: Some(app.scope_revision.clone()),
-        expires_at: Some(now().0 + FILE_CHANGE_RETENTION_SECONDS as i64 * 1000),
+        // 变更游标按日志位置/epoch 失效；空闲的最新位置不能因签发时间而过期。
+        expires_at: None,
         binding: String::new(),
         position: serde_json::json!(seq),
         scan: None,
@@ -751,7 +752,7 @@ impl AppPlatform {
         }
         let has_more = checked < high_water;
         cursor.position = serde_json::json!(checked);
-        cursor.expires_at = Some(now().0 + FILE_CHANGE_RETENTION_SECONDS as i64 * 1000);
+        cursor.expires_at = None;
         cursor.high_water = if has_more { Some(high_water) } else { None };
         let next_cursor = self.cursors.encode(&cursor)?;
         tx.commit().await?;
@@ -825,4 +826,276 @@ struct ChangeRow {
     structural: bool,
     previous_ancestors: String,
     previous_path: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::tests::{authorize_all, fixture};
+    use tgdrive_contract::runtime::{InstalledApp, ScopeUpdateRequest};
+
+    async fn changes(
+        platform: &AppPlatform,
+        app: &InstalledApp,
+        cursor: Option<String>,
+        limit: u16,
+    ) -> PlatformResult<FileChangesPage> {
+        platform
+            .file_changes(
+                &app.manifest.id,
+                &app.generation,
+                FileChangesRequest { cursor, limit },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn idle_change_cursor_is_stable_after_retention_and_resumes_new_changes() {
+        let (_dir, platform, _) = fixture().await;
+        let app = authorize_all(&platform).await;
+        let db = &platform.host.vfs.db;
+        db.mkdir(1, "before-idle").await.unwrap();
+        let initial = changes(&platform, &app, None, 10).await.unwrap();
+        assert!(initial.reset_required);
+        assert_eq!(
+            platform
+                .cursors
+                .decode(&initial.next_cursor)
+                .unwrap()
+                .expires_at,
+            None
+        );
+
+        for _ in 0..2 {
+            let page = changes(&platform, &app, Some(initial.next_cursor.clone()), 10)
+                .await
+                .unwrap();
+            assert!(page.changes.is_empty());
+            assert!(!page.has_more);
+            assert_eq!(page.next_cursor, initial.next_cursor);
+        }
+        assert_eq!(
+            changes(&platform, &app, None, 10)
+                .await
+                .unwrap()
+                .next_cursor,
+            initial.next_cursor,
+            "同位置的首个 checkpoint 也必须逐字节一致"
+        );
+
+        // 将最新一条日志放到保留期之外，模拟长时间无写入，不等待真实的七天。
+        sqlx::query("UPDATE app_file_changes SET occurred_at=?")
+            .bind(now().0 - FILE_CHANGE_RETENTION_SECONDS as i64 * 1000 - 1_000)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let page = changes(&platform, &app, Some(initial.next_cursor.clone()), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.next_cursor, initial.next_cursor);
+        crate::apps::restore::prune_changes(db).await.unwrap();
+        let page = changes(&platform, &app, Some(initial.next_cursor.clone()), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.next_cursor, initial.next_cursor);
+
+        db.mkdir(1, "after-idle").await.unwrap();
+        let page = changes(&platform, &app, Some(initial.next_cursor.clone()), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.changes.len(), 1);
+        assert!(!page.has_more);
+        assert_ne!(page.next_cursor, initial.next_cursor);
+        assert_eq!(
+            platform
+                .cursors
+                .decode(&page.next_cursor)
+                .unwrap()
+                .expires_at,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn change_cursor_behind_expired_log_expires_before_and_after_pruning() {
+        let (_dir, platform, _) = fixture().await;
+        let app = authorize_all(&platform).await;
+        let db = &platform.host.vfs.db;
+        let initial = changes(&platform, &app, None, 10).await.unwrap();
+        db.mkdir(1, "missed-change").await.unwrap();
+        sqlx::query("UPDATE app_file_changes SET occurred_at=?")
+            .bind(now().0 - FILE_CHANGE_RETENTION_SECONDS as i64 * 1000 - 1_000)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for pruned in [false, true] {
+            if pruned {
+                crate::apps::restore::prune_changes(db).await.unwrap();
+            }
+            let error = changes(&platform, &app, Some(initial.next_cursor.clone()), 10)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, error_code::CURSOR_EXPIRED);
+            assert!(error.details.unwrap()["checkpoint"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn max_entries_trim_expires_only_cursors_behind_trimmed_position() {
+        let (_dir, platform, _) = fixture().await;
+        let app = authorize_all(&platform).await;
+        let db = &platform.host.vfs.db;
+        sqlx::query("UPDATE app_change_state SET max_entries=2 WHERE id=1")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let initial = changes(&platform, &app, None, 10).await.unwrap();
+        db.mkdir(1, "trimmed").await.unwrap();
+        let boundary = changes(&platform, &app, None, 10).await.unwrap();
+        db.mkdir(1, "retained-1").await.unwrap();
+        db.mkdir(1, "retained-2").await.unwrap();
+        assert_eq!(
+            changes(&platform, &app, Some(initial.next_cursor), 10)
+                .await
+                .unwrap_err()
+                .code,
+            error_code::CURSOR_EXPIRED
+        );
+        let page = changes(&platform, &app, Some(boundary.next_cursor), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.changes.len(), 2);
+        assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn epoch_change_expires_a_timeless_change_cursor() {
+        let (_dir, platform, _) = fixture().await;
+        let app = authorize_all(&platform).await;
+        let initial = changes(&platform, &app, None, 10).await.unwrap();
+        sqlx::query("DELETE FROM app_file_changes")
+            .execute(&platform.host.vfs.db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app_change_state SET epoch=? WHERE id=1")
+            .bind(crate::apps::opaque())
+            .execute(&platform.host.vfs.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            changes(&platform, &app, Some(initial.next_cursor), 10)
+                .await
+                .unwrap_err()
+                .code,
+            error_code::CURSOR_EXPIRED
+        );
+    }
+
+    #[tokio::test]
+    async fn change_pagination_keeps_high_water_and_replayed_tokens_stable() {
+        let (_dir, platform, _) = fixture().await;
+        let app = authorize_all(&platform).await;
+        let db = &platform.host.vfs.db;
+        let initial = changes(&platform, &app, None, 1).await.unwrap();
+        for name in ["batch-1", "batch-2", "batch-3"] {
+            db.mkdir(1, name).await.unwrap();
+        }
+        let first = changes(&platform, &app, Some(initial.next_cursor.clone()), 1)
+            .await
+            .unwrap();
+        assert!(first.has_more);
+        let high_water = platform
+            .cursors
+            .decode(&first.next_cursor)
+            .unwrap()
+            .high_water;
+        assert!(high_water.is_some());
+        assert_eq!(
+            changes(&platform, &app, Some(initial.next_cursor), 1)
+                .await
+                .unwrap()
+                .next_cursor,
+            first.next_cursor
+        );
+        db.mkdir(1, "next-batch").await.unwrap();
+        let second = changes(&platform, &app, Some(first.next_cursor.clone()), 1)
+            .await
+            .unwrap();
+        assert!(second.has_more);
+        assert_eq!(
+            platform
+                .cursors
+                .decode(&second.next_cursor)
+                .unwrap()
+                .high_water,
+            high_water
+        );
+        assert_eq!(
+            changes(&platform, &app, Some(first.next_cursor), 1)
+                .await
+                .unwrap()
+                .next_cursor,
+            second.next_cursor
+        );
+        let last = changes(&platform, &app, Some(second.next_cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(last.changes.len(), 1);
+        assert!(!last.has_more);
+        let last_cursor = platform.cursors.decode(&last.next_cursor).unwrap();
+        assert_eq!(last_cursor.high_water, None);
+        assert_eq!(last_cursor.position.as_i64(), high_water);
+        let next_batch = changes(&platform, &app, Some(last.next_cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(next_batch.changes.len(), 1);
+        assert!(!next_batch.has_more);
+    }
+
+    #[tokio::test]
+    async fn scope_and_generation_changes_reject_timeless_change_cursors() {
+        let (_dir, platform, _) = fixture().await;
+        let mut app = authorize_all(&platform).await;
+        let db = &platform.host.vfs.db;
+        let directory = db.mkdir(1, "authorized").await.unwrap();
+        let initial = changes(&platform, &app, None, 10).await.unwrap();
+        store::update_scope(
+            db,
+            &app.manifest.id,
+            ScopeUpdateRequest {
+                expected_revision: app.scope.revision.clone(),
+                scope: DirectoryScope::Selected {
+                    directories: vec![DirectoryGrant {
+                        directory_id: directory.id.to_string(),
+                        access: AccessLevel::ReadOnly,
+                    }],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            changes(&platform, &app, Some(initial.next_cursor), 10)
+                .await
+                .unwrap_err()
+                .code,
+            error_code::SCOPE_CHANGED
+        );
+        let current = changes(&platform, &app, None, 10).await.unwrap();
+        // 安装/升级都更换 generation；只改本地记录，验证旧游标不能跨安装使用。
+        app.generation = crate::apps::opaque();
+        sqlx::query("UPDATE app_installations SET generation=? WHERE id=?")
+            .bind(&app.generation)
+            .bind(&app.manifest.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            changes(&platform, &app, Some(current.next_cursor), 10)
+                .await
+                .unwrap_err()
+                .code,
+            error_code::APP_CHANGED
+        );
+    }
 }
