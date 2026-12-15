@@ -12,6 +12,8 @@ const Files = () => import('./views/Files.vue')
 const Admin = () => import('./views/Admin.vue')
 const Share = () => import('./views/Share.vue')
 
+const LAST_FILES_LOCATION = 'tgdrive.last-files-location'
+
 export const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
@@ -32,7 +34,14 @@ export const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
+router.beforeEach((to, from) => {
+  // 主屏幕冷启动从 manifest 的固定入口进入时，回到上次浏览的目录与收藏视图。
+  if (from.matched.length === 0 && to.path === '/files/') {
+    try {
+      const last = localStorage.getItem(LAST_FILES_LOCATION)
+      if (last?.startsWith('/files/') && last !== to.fullPath) return last
+    } catch { /* 存储不可用时仍打开默认文件页。 */ }
+  }
   // 认证失效必须能离开，不能被上传冲突弹层拦住。
   if (to.path === '/login') { closeAllOverlays(); return true }
   if (closeTopOverlay()) return false

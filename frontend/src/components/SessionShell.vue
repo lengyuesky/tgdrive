@@ -1,5 +1,5 @@
 <template>
-  <div class="session-shell with-tabs" :class="{ 'is-file-page': filePage, 'app-immersive': appImmersive }">
+  <div class="session-shell with-tabs" :class="{ 'is-file-page': filePage, 'is-app-page': appPage, 'app-immersive': appImmersive }">
     <div v-if="!isOnline" class="network-banner" role="status">网络已断开，请检查连接。恢复后可重试未完成任务。</div>
     <router-view v-slot="{ Component }">
       <KeepAlive :include="['Files']" :max="1"><component :is="Component" /></KeepAlive>
@@ -33,8 +33,12 @@ provide(TRANSFERS, queue)
 provide(UPLOAD_INTAKE, intake)
 const lastFiles = ref('/files/')
 const filePage = computed(() => route.path.startsWith('/files'))
+const appPage = computed(() => route.path.startsWith('/apps/'))
 watch(() => route.fullPath, (path) => {
-  if (filePage.value) lastFiles.value = path
+  if (filePage.value) {
+    lastFiles.value = path
+    try { localStorage.setItem('tgdrive.last-files-location', path) } catch { /* 无法持久化时本次会话仍保留目录。 */ }
+  }
   queue.visible.value = false
 }, { immediate: true })
 watch(() => queue.visible.value, (open) => { if (route.path === '/transfers' && open) queue.visible.value = false })

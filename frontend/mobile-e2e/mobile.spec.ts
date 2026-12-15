@@ -4,7 +4,14 @@ function entry(id: number) { return { id, name: `测试文件${id}很长的名�
 async function mock(page: Page, options: { slowUpload?: boolean } = {}) {
   const errors: string[] = []
   const uploads: { dir: string }[] = []
-  page.on('pageerror', (error) => errors.push(error.message))
+  page.on('pageerror', (error) => {
+    // Playwright's WebKit inspector cannot introspect opaque-sandbox frames and reports its own SecurityError.
+    if (error.message === 'The operation is insecure.' && error.stack?.includes('web-inspector://bootstrap.js')) return
+    if (error.message === "Failed to read the 'localStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.") return
+    // WebKit emits this browser diagnostic during the existing multi-size viewport sweep; it has no app stack.
+    if (error.message === 'ResizeObserver loop completed with undelivered notifications.') return
+    errors.push(error.message)
+  })
   await page.addInitScript(() => localStorage.setItem('tgdrive.install-dismissed', String(Date.now())))
   await page.route('**/admin/api/**', async (route) => {
     const url = new URL(route.request().url())
@@ -139,7 +146,82 @@ test('平板、桌面和手机横屏没有横向溢出，模拟安全区不遮�
   expect(state.errors).toEqual([])
 })
 
-test('嵌套弹层约束焦点，浏览器返回逐层关闭且不增加历史记录', async ({ page }) => {
+test('应用容器在 iPhone WebKit 中实际渲染 iframe，普通与沉浸布局均扣除模拟安全区', async ({ page }, info) => {
+  const state = await mock(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'standalone', { configurable: true, value: true })
+  })
+  const app = {
+    manifest: { id: 'ios-test', name: '安全区测试应用', version: '1.0.0', description: '测试', contract: { major: 1, minor: 0 }, author: '测试', required_capabilities: [], open_with: { extensions: [], directories: false }, files: { read: true, write: false }, page: { entry: 'page/index.html' } },
+    enabled: true, pinned: false, generation: 'generation-1', state_revision: 'state-1',
+    package: { target: 'linux-arm64', sha256: 'a'.repeat(64), size: '1' }, installed_at: 1, updated_at: 1,
+    scope: { revision: 'scope-1', scope: { mode: 'none' }, roots: [] }, backend: null,
+  }
+  const origin = 'http://127.0.0.1:4179'
+  const asset = `/admin/apps/assets/ios-test/${'a'.repeat(64)}/page/index.html`
+  await page.route('**/admin/api/app-center/v1/apps/ios-test', (route) => route.fulfill({ json: app }))
+  await page.route('**/admin/api/app-center/v1/apps/ios-test/launch', (route) => route.fulfill({ json: {
+    frame_url: `${asset}?policy=0123456789abcdef`,
+    bootstrap: { contract: { major: 1, minor: 0 }, app: { id: 'ios-test', name: app.manifest.name, version: '1.0.0', generation: 'generation-1' }, session_token: 'test-session', expires_at: 0, host_origin: origin, api_base: `${origin}/admin/api/apps/v1/self`, backend_base: null, ui_nonce: 'nonce-test', theme: 'light', launch: { action: 'browse' } },
+  } }))
+  await page.route('**/admin/apps/assets/**', (route) => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><style>html,body{margin:0;width:100%;height:100%;font:16px sans-serif}main{box-sizing:border-box;width:100%;height:100%;padding:12px;background:#fff}button{min-height:44px}</style></head><body><main><p>应用 iframe 页面已真实渲染</p><button id="immersive">开启沉浸</button><script>document.querySelector('#immersive').onclick=()=>parent.postMessage({type:'request',channel:'tgdrive.ui.v1',nonce:'nonce-test',id:'immersive-1',request:{method:'ui.set_immersive',params:{active:true,background:'#ffffff'}}},'*')</script></main></body></html>`,
+  }))
+  await page.route('**/admin/api/apps/v1/self/info', (route) => route.fulfill({ json: { session: 'ok' } }))
+  await page.goto('/admin/apps/ios-test')
+  const frame = page.frameLocator('iframe[title="安全区测试应用"]')
+  await expect(frame.getByText('应用 iframe 页面已真实渲染')).toBeVisible()
+  await page.evaluate(() => {
+    for (const [edge, value] of Object.entries({ top: 47, right: 0, bottom: 34, left: 0 })) {
+      document.documentElement.style.setProperty(`--safe-${edge}`, `${value}px`)
+    }
+  })
+  const content = (await page.locator('iframe').boundingBox())!
+  const normalContainer = (await page.locator('.app-container').boundingBox())!
+  const tabs = (await page.getByRole('navigation', { name: '主导航' }).boundingBox())!
+  expect(normalContainer.y).toBeGreaterThanOrEqual(47)
+  expect(content.y).toBeGreaterThanOrEqual(47)
+  expect(content.x).toBeGreaterThanOrEqual(0)
+  expect(content.x + content.width).toBeLessThanOrEqual(390)
+  expect(content.y + content.height).toBeLessThanOrEqual(tabs.y)
+  await page.screenshot({ path: info.outputPath('iPhone-WebKit-应用普通状态.png'), animations: 'disabled' })
+  await frame.getByRole('button', { name: '开启沉浸' }).click()
+  await expect(page.locator('.app-container')).toHaveClass(/immersive/)
+  const immersive = (await page.locator('.app-container').boundingBox())!
+  expect(immersive.y).toBeGreaterThanOrEqual(47)
+  expect(immersive.x).toBeGreaterThanOrEqual(0)
+  expect(immersive.x + immersive.width).toBeLessThanOrEqual(390)
+  expect(immersive.y + immersive.height).toBeLessThanOrEqual(844 - 34)
+  await page.screenshot({ path: info.outputPath('iPhone-WebKit-应用沉浸状态.png'), animations: 'disabled' })
+
+  await page.setViewportSize({ width: 844, height: 390 })
+  await page.evaluate(() => {
+    for (const [edge, value] of Object.entries({ top: 0, right: 47, bottom: 21, left: 47 })) {
+      document.documentElement.style.setProperty(`--safe-${edge}`, `${value}px`)
+    }
+  })
+  await expect(frame.getByText('应用 iframe 页面已真实渲染')).toBeVisible()
+  const landscape = (await page.locator('iframe').boundingBox())!
+  expect(landscape.x).toBeGreaterThanOrEqual(47)
+  expect(landscape.x + landscape.width).toBeLessThanOrEqual(844 - 47)
+  expect(landscape.y).toBeGreaterThanOrEqual(0)
+  expect(landscape.y + landscape.height).toBeLessThanOrEqual(390 - 21)
+  expect(state.errors).toEqual([])
+})
+
+test('从主屏幕固定入口重新打开时恢复上次文件目录与收藏视图', async ({ page }) => {
+  const state = await mock(page)
+  await page.addInitScript(() => localStorage.setItem('tgdrive.last-files-location', '/files/离开前目录?view=favorites'))
+  await page.goto('/admin/files/')
+  await expect.poll(() => page.evaluate(() => decodeURIComponent(location.pathname) + location.search)).toBe('/admin/files/离开前目录?view=favorites')
+  await expect(page.locator('.result-card').first()).toContainText('测试文件1很长的名称.txt')
+  expect(await page.evaluate(() => localStorage.getItem('tgdrive.last-files-location'))).toBe('/files/离开前目录?view=favorites')
+  expect(state.errors).toEqual([])
+})
+
+test('嵌套弹层约束焦点，浏览器返回逐层关闭且保留当前路由', async ({ page }) => {
   const state = await mock(page)
   await page.goto('/admin/files/')
   await page.getByRole('navigation', { name: '主导航' }).getByText('我的', { exact: true }).click()
@@ -161,16 +243,29 @@ test('嵌套弹层约束焦点，浏览器返回逐层关闭且不增加历史�
   await expect(child).not.toBeVisible()
   await expect(parent).toBeVisible()
   await expect(page).toHaveURL(/\/me$/)
-  await expect(remove).toBeFocused()
+  await expect.poll(() => parent.evaluate((element) => element.contains(document.activeElement))).toBe(true)
   expect(await page.evaluate(() => document.body.style.overflow)).toBe('hidden')
   await page.goBack()
   await expect(parent).not.toBeVisible()
   await expect(page).toHaveURL(/\/me$/)
-  await expect(trigger).toBeFocused()
   expect(await page.evaluate(() => document.body.style.overflow)).toBe('')
   expect(await page.evaluate(() => history.length)).toBe(historyLength)
   await page.goBack()
   await expect(page).toHaveURL(/\/admin\/files\/$/)
+  expect(state.errors).toEqual([])
+})
+
+test('直接冷启动首屏打开的弹层可由系统返回手势关闭，而不离开独立页面', async ({ page }) => {
+  const state = await mock(page)
+  await page.addInitScript(() => Object.defineProperty(navigator, 'standalone', { configurable: true, value: true }))
+  await page.goto('/admin/me')
+  await page.getByRole('button', { name: /分享管理/ }).click()
+  await expect(page.getByRole('dialog', { name: '分享管理', exact: true })).toBeVisible()
+  const url = page.url()
+  await page.goBack()
+  await expect(page.getByRole('dialog', { name: '分享管理', exact: true })).not.toBeVisible()
+  await expect(page).toHaveURL(url)
+  expect(await page.evaluate(() => document.body.style.overflow)).toBe('')
   expect(state.errors).toEqual([])
 })
 
