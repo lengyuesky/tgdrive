@@ -17,6 +17,7 @@ import { center, endpoint, pageLifecycle, AppApiError, loadInstalled } from './c
 import { createUiChannel } from './ui-channel'
 import { appImmersive } from './view-state'
 import { isDark } from '../theme'
+import { clearApplicationBackDepth, setApplicationBackDepth } from '../mobile/overlays'
 import { BOOTSTRAP_FRAGMENT_KEY, LIMITS, type FileNode, type InstalledApp, type PageBootstrap, type RuntimeInfo, type TaskProgress } from './contract'
 const route = useRoute(), router = useRouter(), frame = ref<HTMLIFrameElement>(), scope = ref<InstanceType<typeof ScopeEditor>>(), picker = ref<InstanceType<typeof DirPicker>>()
 const app = ref<InstalledApp>(), bootstrap = ref<PageBootstrap>(), frameUrl = ref(''), title = ref('应用页面'), error = ref(''), loading = ref(false), background = ref<string>(), tasks = ref<TaskProgress[]>([])
@@ -24,13 +25,13 @@ const scopeSummary = computed(() => {
   const scope = app.value?.scope.scope
   return !scope || scope.mode === 'none' ? '尚未授权文件夹' : scope.mode === 'all' ? '已授权全部文件夹' : `已授权 ${scope.directories.length} 个文件夹`
 })
-let channel: ReturnType<typeof createUiChannel> | undefined, monitor: ReturnType<typeof setInterval> | undefined, sequence = 0
+let channel: ReturnType<typeof createUiChannel> | undefined, monitor: ReturnType<typeof setInterval> | undefined, sequence = 0, disposed = false
 const originalTitle = document.title
 function restoreShell() { appImmersive.value = false; background.value = undefined; tasks.value = []; document.title = originalTitle }
 function encode(value: PageBootstrap) { const bytes = new TextEncoder().encode(JSON.stringify(value)); return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '') }
 function origin() { return window.location.origin }
 async function start() {
-  const current = ++sequence; loading.value = true; error.value = ''; restoreShell(); bootstrap.value = undefined
+  const current = ++sequence; disposed = false; loading.value = true; error.value = ''; restoreShell(); bootstrap.value = undefined
   try {
     const id = String(route.params.appId); app.value = await center.app(id)
     const open = typeof route.query.open === 'string' ? route.query.open : undefined
@@ -74,6 +75,7 @@ async function start() {
         return result
       },
       task(progress) { const index = tasks.value.findIndex((task) => task.id === progress.id); if (index >= 0) tasks.value[index] = progress; else { if (tasks.value.length >= LIMITS.MAX_UI_REQUESTS) tasks.value = tasks.value.filter((task) => task.state === 'running').slice(-LIMITS.MAX_UI_REQUESTS + 1); tasks.value.push(progress) } },
+      backDepth(depth) { setApplicationBackDepth(depth, () => channel?.notice({ event: 'ui.back' })) },
       async closeSession() { await pageLifecycle<void>(value.session_token, 'session.close').catch(() => undefined) },
       async leave() { await leave() },
     })
@@ -89,15 +91,35 @@ function receive(event: MessageEvent) { void channel?.receive(event) }
 window.addEventListener('message', receive)
 function frameLoaded() { channel?.notice({ event: 'ui.theme_changed', data: { theme: isDark.value ? 'dark' : 'light' } }) }
 watch(isDark, () => frameLoaded())
-function dispose() { channel?.dispose(); channel = undefined; if (monitor) clearInterval(monitor); monitor = undefined; scope.value?.close(); picker.value?.close(); bootstrap.value = undefined; restoreShell() }
-async function close() { scope.value?.close(); picker.value?.close(); await channel?.beforeClose(); dispose() }
+async function dispose(): Promise<void> {
+  if (disposed) return
+  disposed = true
+  await channel?.beforeClose()
+  channel?.dispose(); channel = undefined
+  if (monitor) clearInterval(monitor); monitor = undefined
+  await clearApplicationBackDepth()
+  scope.value?.close(); picker.value?.close(); bootstrap.value = undefined; restoreShell()
+  await nextTick()
+}
+async function close() {
+  scope.value?.close(); picker.value?.close(); await channel?.beforeClose()
+  await dispose()
+}
 async function leave() { await close(); const target = typeof route.query.from === 'string' && route.query.from.startsWith('/files') ? route.query.from : '/apps'; await router.replace(target) }
 async function authorize() { if (!app.value) return; const result = await scope.value?.open(app.value); if (result) app.value.scope = result; await loadInstalled(true) }
-onBeforeRouteLeave(async (to) => { if (to.path === '/login') { const token = bootstrap.value?.session_token; if (token) void pageLifecycle<void>(token, 'session.close').catch(() => undefined); dispose(); return true } await close(); return true })
+onBeforeRouteLeave(async (to) => {
+  if (to.path === '/login') {
+    const token = bootstrap.value?.session_token
+    if (token) void pageLifecycle<void>(token, 'session.close').catch(() => undefined)
+    await dispose()
+    return true
+  }
+  await close(); return true
+})
 onBeforeRouteUpdate(async () => { await close(); return true })
 watch(() => route.fullPath, () => { void start() }, { immediate: true })
 onBeforeUnmount(() => { sequence++; window.removeEventListener('message', receive); void channel?.beforeClose(); dispose() })
 </script>
 <style scoped>
-.app-container { display:flex;flex:1 1 auto;flex-direction:column;min-height:0;height:100%;padding:16px;box-sizing:border-box; }.app-toolbar{display:flex;align-items:center;gap:12px;min-height:52px;flex-wrap:wrap}.app-toolbar h1{flex:1;font-size:18px;margin:0}.app-toolbar span{color:var(--el-text-color-secondary);font-size:12px}.frame-wrap{flex:1;min-height:0;height:auto}.app-container iframe{display:block;width:100%;height:100%;min-height:0;border:0;border-radius:12px;background:var(--el-bg-color)}.app-container.immersive{position:fixed;inset:var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);z-index:1000;padding:0;min-height:0;height:auto}.immersive .frame-wrap,.immersive iframe{height:100%;min-height:0;border-radius:0}.task-list{padding:12px;max-height:180px;overflow:auto}.task-list>div{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;padding:6px 0}.loading{color:var(--el-text-color-secondary)}@media(max-width:767px){.app-toolbar span{display:none}.app-container{padding:8px}}
+.app-container { display:flex;flex:1 1 auto;flex-direction:column;min-height:0;height:100%;padding:16px;box-sizing:border-box; }.app-toolbar{display:flex;align-items:center;gap:12px;min-height:52px;flex-wrap:wrap}.app-toolbar h1{flex:1;font-size:18px;margin:0}.app-toolbar span{color:var(--el-text-color-secondary);font-size:12px}.frame-wrap{flex:1;min-height:0;height:auto}.app-container iframe{display:block;width:100%;height:100%;min-height:0;border:0;border-radius:12px;background:var(--el-bg-color)}.app-container.immersive{position:fixed;inset:0;z-index:1000;padding:var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);min-height:0;height:auto}.immersive .frame-wrap,.immersive iframe{height:100%;min-height:0;border-radius:0}.task-list{padding:12px;max-height:180px;overflow:auto}.task-list>div{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;padding:6px 0}.loading{color:var(--el-text-color-secondary)}@media(max-width:767px){.app-toolbar span{display:none}.app-container{padding:8px}}
 </style>

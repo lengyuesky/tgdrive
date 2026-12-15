@@ -36,6 +36,42 @@ async function mock(page: Page, options: { slowUpload?: boolean } = {}) {
   })
   return { errors, uploads }
 }
+async function openBackTestApp(page: Page) {
+  const name = '返回层级测试应用', origin = 'http://127.0.0.1:4179', hash = 'c'.repeat(64)
+  const app = {
+    manifest: { id: 'ios-back-test', name, version: '1.0.0', description: '测试', contract: { major: 1, minor: 0 }, author: '测试', required_capabilities: [], open_with: { directories: false, extensions: [] }, files: { read: true, write: false }, page: { entry: 'page/index.html' } },
+    enabled: true, pinned: false, generation: 'generation-back', state_revision: 'state-back', package: { target: 'linux-arm64', sha256: hash, size: '1' }, installed_at: 1, updated_at: 1,
+    scope: { revision: 'scope-back', scope: { mode: 'none' }, roots: [] }, backend: null,
+  }
+  const asset = `/admin/apps/assets/ios-back-test/${hash}/page/index.html`
+  await page.route('**/admin/api/app-center/v1/apps', route => route.fulfill({ json: { apps: [app], root_app: { app_id: null, revision: 'root-back' } } }))
+  await page.route('**/admin/api/app-center/v1/catalog', route => route.fulfill({ json: { status: { state: 'disabled' }, result: { catalog: { entries: [] }, incompatible: [] } } }))
+  await page.route('**/admin/api/app-center/v1/resource-limits', route => route.fulfill({ json: { memory_bytes: '0', cpu_millis: 0, memory_enforced: false, cpu_enforced: false } }))
+  await page.route('**/admin/api/app-center/v1/apps/ios-back-test', route => route.fulfill({ json: app }))
+  await page.route('**/admin/api/app-center/v1/apps/ios-back-test/launch', route => route.fulfill({ json: {
+    frame_url: `${asset}?policy=abcdef0123456789`,
+    bootstrap: { contract: { major: 1, minor: 1 }, app: { id: app.manifest.id, name, version: '1.0.0', generation: app.generation }, session_token: 'test-back-session', expires_at: 0, host_origin: origin, api_base: `${origin}/admin/api/apps/v1/self`, backend_base: null, ui_nonce: 'nonce-back', theme: 'light', launch: { action: 'browse' } },
+  } }))
+  await page.route('**/admin/apps/assets/**', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><main><h2>返回应用已渲染</h2><p id="depth"></p><button id="add-layer">打开应用内层</button><button id="close-layer">关闭应用内层</button><button id="request-scope">打开宿主授权层</button><button id="close-app">关闭应用</button></main><script>
+    const channel='tgdrive.ui.v1', nonce='nonce-back', waiting=new Map(); let serial=0, depth=0, backs=0
+    const render=()=>{document.body.dataset.depth=String(depth);document.body.dataset.backCount=String(backs);document.querySelector('#depth').textContent='层数 '+depth}
+    const send=(method,params)=>{const id='back-'+(++serial);if(method==='ui.set_back_depth')waiting.set(id,params.depth);parent.postMessage({type:'request',channel,nonce,id,request:{method,...(params===undefined?{}:{params})}},'*')}
+    const report=()=>send('ui.set_back_depth',{depth})
+    document.querySelector('#add-layer').onclick=()=>{if(depth<16){depth++;render();report()}}
+    document.querySelector('#close-layer').onclick=()=>{if(depth){depth--;render();report()}}
+    document.querySelector('#request-scope').onclick=()=>send('ui.request_scope',{reason:'测试宿主弹层优先级',preferred_access:'read_only'})
+    document.querySelector('#close-app').onclick=()=>send('ui.close')
+    addEventListener('message',event=>{const message=event.data;if(message?.type==='response'){if(waiting.has(message.id)){document.body.dataset.reportedDepth=String(waiting.get(message.id));waiting.delete(message.id)}return}const notice=message?.notice;if(notice?.event==='ui.back'&&depth){depth--;backs++;render();report()}else if(notice?.event==='ui.before_close')send('ui.closed',{close_id:notice.data.close_id})})
+    render()
+  </script></body></html>` }))
+  await page.route('**/admin/api/apps/v1/self/info', route => route.fulfill({ json: { session: 'ok' } }))
+  await page.goto('/admin/files/')
+  await page.getByRole('navigation', { name: '主导航' }).getByText('应用', { exact: true }).click()
+  await page.getByRole('button', { name: `打开 ${name}` }).click()
+  const frame = page.frameLocator(`iframe[title="${name}"]`)
+  await expect(frame.getByText('返回应用已渲染')).toBeVisible()
+  return frame
+}
 async function noOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true)
 }
@@ -167,14 +203,14 @@ test('应用容器在 iPhone WebKit 中实际渲染 iframe，普通与沉浸布�
   } }))
   await page.route('**/admin/apps/assets/**', (route) => route.fulfill({
     contentType: 'text/html',
-    body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><style>html,body{margin:0;width:100%;height:100%;font:16px sans-serif}main{box-sizing:border-box;width:100%;height:100%;padding:12px;background:#fff}button{min-height:44px}</style></head><body><main><p>应用 iframe 页面已真实渲染</p><button id="immersive">开启沉浸</button><script>document.querySelector('#immersive').onclick=()=>parent.postMessage({type:'request',channel:'tgdrive.ui.v1',nonce:'nonce-test',id:'immersive-1',request:{method:'ui.set_immersive',params:{active:true,background:'#ffffff'}}},'*')</script></main></body></html>`,
+    body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><style>html,body{margin:0;width:100%;height:100%;font:16px sans-serif}main{box-sizing:border-box;width:100%;height:100%;padding:12px;background:#fff}button{min-height:44px}</style></head><body><main><p>应用 iframe 页面已真实渲染</p><button id="immersive">开启沉浸</button><script>document.querySelector('#immersive').onclick=()=>parent.postMessage({type:'request',channel:'tgdrive.ui.v1',nonce:'nonce-test',id:'immersive-1',request:{method:'ui.set_immersive',params:{active:true,background:'#e66021'}}},'*')</script></main></body></html>`,
   }))
   await page.route('**/admin/api/apps/v1/self/info', (route) => route.fulfill({ json: { session: 'ok' } }))
   await page.goto('/admin/apps/ios-test')
   const frame = page.frameLocator('iframe[title="安全区测试应用"]')
   await expect(frame.getByText('应用 iframe 页面已真实渲染')).toBeVisible()
   await page.evaluate(() => {
-    for (const [edge, value] of Object.entries({ top: 47, right: 0, bottom: 34, left: 0 })) {
+    for (const [edge, value] of Object.entries({ top: 47, right: 12, bottom: 34, left: 12 })) {
       document.documentElement.style.setProperty(`--safe-${edge}`, `${value}px`)
     }
   })
@@ -190,25 +226,160 @@ test('应用容器在 iPhone WebKit 中实际渲染 iframe，普通与沉浸布�
   await frame.getByRole('button', { name: '开启沉浸' }).click()
   await expect(page.locator('.app-container')).toHaveClass(/immersive/)
   const immersive = (await page.locator('.app-container').boundingBox())!
-  expect(immersive.y).toBeGreaterThanOrEqual(47)
-  expect(immersive.x).toBeGreaterThanOrEqual(0)
-  expect(immersive.x + immersive.width).toBeLessThanOrEqual(390)
-  expect(immersive.y + immersive.height).toBeLessThanOrEqual(844 - 34)
+  const immersiveFrame = (await page.locator('iframe').boundingBox())!
+  expect(immersive.x).toBe(0)
+  expect(immersive.y).toBe(0)
+  expect(immersive.width).toBe(390)
+  expect(immersive.height).toBe(844)
+  expect(await page.locator('.app-container').evaluate(element => getComputedStyle(element).backgroundColor)).toBe('rgb(230, 96, 33)')
+  expect(immersiveFrame.x).toBeGreaterThanOrEqual(12)
+  expect(immersiveFrame.y).toBeGreaterThanOrEqual(47)
+  expect(immersiveFrame.x + immersiveFrame.width).toBeLessThanOrEqual(390 - 12)
+  expect(immersiveFrame.y + immersiveFrame.height).toBeLessThanOrEqual(844 - 34)
   await page.screenshot({ path: info.outputPath('iPhone-WebKit-应用沉浸状态.png'), animations: 'disabled' })
 
   await page.setViewportSize({ width: 844, height: 390 })
   await page.evaluate(() => {
-    for (const [edge, value] of Object.entries({ top: 0, right: 47, bottom: 21, left: 47 })) {
+    for (const [edge, value] of Object.entries({ top: 13, right: 47, bottom: 21, left: 47 })) {
       document.documentElement.style.setProperty(`--safe-${edge}`, `${value}px`)
     }
   })
   await expect(frame.getByText('应用 iframe 页面已真实渲染')).toBeVisible()
   const landscape = (await page.locator('iframe').boundingBox())!
+  const landscapeContainer = (await page.locator('.app-container.immersive').boundingBox())!
+  expect(landscapeContainer.x).toBe(0)
+  expect(landscapeContainer.y).toBe(0)
+  expect(landscapeContainer.width).toBe(844)
+  expect(landscapeContainer.height).toBe(390)
   expect(landscape.x).toBeGreaterThanOrEqual(47)
   expect(landscape.x + landscape.width).toBeLessThanOrEqual(844 - 47)
-  expect(landscape.y).toBeGreaterThanOrEqual(0)
+  expect(landscape.y).toBeGreaterThanOrEqual(13)
   expect(landscape.y + landscape.height).toBeLessThanOrEqual(390 - 21)
+  await page.screenshot({ path: info.outputPath('iPhone-WebKit-应用横屏安全区.png'), animations: 'disabled' })
   expect(state.errors).toEqual([])
+})
+
+test('关闭 iframe 自身历史后，第一次返回回到宿主应用中心且不经过死条目', async ({ page }) => {
+  const state = await mock(page)
+  const app = {
+    manifest: { id: 'ios-test', name: '历史测试应用', version: '1.0.0', description: '测试', contract: { major: 1, minor: 0 }, author: '测试', required_capabilities: [], open_with: { extensions: [], directories: false }, files: { read: true, write: false }, page: { entry: 'page/index.html' } },
+    enabled: true, pinned: false, generation: 'generation-1', state_revision: 'state-1',
+    package: { target: 'linux-arm64', sha256: 'b'.repeat(64), size: '1' }, installed_at: 1, updated_at: 1,
+    scope: { revision: 'scope-1', scope: { mode: 'none' }, roots: [] }, backend: null,
+  }
+  const origin = 'http://127.0.0.1:4179'
+  const asset = `/admin/apps/assets/ios-test/${'b'.repeat(64)}/page/index.html`
+  await page.route('**/admin/api/app-center/v1/apps', (route) => route.fulfill({ json: { apps: [app], root_app: { app_id: null, revision: 'root-1' } } }))
+  await page.route('**/admin/api/app-center/v1/catalog', (route) => route.fulfill({ json: { status: { state: 'disabled' }, result: { catalog: { entries: [] }, incompatible: [] } } }))
+  await page.route('**/admin/api/app-center/v1/resource-limits', (route) => route.fulfill({ json: { memory_bytes: '0', cpu_millis: 0, memory_enforced: false, cpu_enforced: false } }))
+  await page.route('**/admin/api/app-center/v1/apps/ios-test', (route) => route.fulfill({ json: app }))
+  await page.route('**/admin/api/app-center/v1/apps/ios-test/launch', (route) => route.fulfill({ json: {
+    frame_url: `${asset}?policy=abcdef0123456789`,
+    bootstrap: { contract: { major: 1, minor: 0 }, app: { id: 'ios-test', name: app.manifest.name, version: '1.0.0', generation: 'generation-1' }, session_token: 'test-session', expires_at: 0, host_origin: origin, api_base: `${origin}/admin/api/apps/v1/self`, backend_base: null, ui_nonce: 'nonce-history', theme: 'light', launch: { action: 'browse' } },
+  } }))
+  await page.route('**/admin/apps/assets/**', (route) => route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><meta charset="utf-8"></head><body><main>应用页面已打开</main><button id="close">关闭应用</button><script>
+    const initialHistoryLength=history.length
+    history.pushState({view:1},''); history.pushState({view:2},''); history.pushState({view:3},'')
+    const send=(id,method,params)=>parent.postMessage({type:'request',channel:'tgdrive.ui.v1',nonce:'nonce-history',id,request:{method,params}},'*')
+    document.querySelector('#close').onclick=()=>send('close-1','ui.close',undefined)
+    addEventListener('message',event=>{const notice=event.data?.notice;if(notice?.event==='ui.before_close'){const extra=history.length-initialHistoryLength;if(extra<=0){send('saved-1','ui.closed',{close_id:notice.data.close_id});return}const finish=()=>send('saved-1','ui.closed',{close_id:notice.data.close_id});addEventListener('popstate',finish,{once:true});history.go(-extra)}})
+  </script></body></html>` }))
+  await page.route('**/admin/api/apps/v1/self/info', (route) => route.fulfill({ json: { session: 'ok' } }))
+  await page.goto('/admin/files/')
+  await page.getByRole('navigation', { name: '主导航' }).getByText('应用', { exact: true }).click()
+  await expect(page.getByRole('button', { name: '打开 历史测试应用' })).toBeVisible()
+  await page.getByRole('button', { name: '打开 历史测试应用' }).click()
+  const frame = page.frameLocator('iframe[title="历史测试应用"]')
+  await expect(frame.getByText('应用页面已打开')).toBeVisible()
+  await frame.getByRole('button', { name: '关闭应用' }).click()
+  await expect(page.getByRole('heading', { name: '应用中心' })).toBeVisible()
+  await expect(page.locator('iframe')).toHaveCount(0)
+  const closedPosition = await page.evaluate(() => (history.state as { position?: number } | null)?.position)
+  if (typeof closedPosition !== 'number') throw new Error('关闭应用后的路由历史没有位置标记')
+  await page.evaluate(() => history.back())
+  await expect(page).toHaveURL(/\/admin\/apps$/)
+  await expect.poll(() => page.evaluate(() => (history.state as { position?: number } | null)?.position)).toBe(closedPosition - 1)
+  await page.evaluate(() => history.back())
+  await expect(page).toHaveURL(/\/admin\/files\/$/)
+  expect(state.errors).toEqual([])
+})
+
+test('应用内两层逐次返回，第三次正常离开应用', async ({ page }) => {
+  await mock(page)
+  const frame = await openBackTestApp(page), body = frame.locator('body')
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('2')
+  await page.goBack()
+  await expect.poll(() => body.getAttribute('data-depth')).toBe('1')
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('1')
+  await expect(page.locator('iframe')).toHaveCount(1)
+  await page.goBack()
+  await expect.poll(() => body.getAttribute('data-depth')).toBe('0')
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('0')
+  await expect(page.locator('iframe')).toHaveCount(1)
+  await page.goBack()
+  await expect(page.locator('iframe')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: '应用中心' })).toBeVisible()
+})
+
+test('连续快速返回两次各关闭一层而不离开应用', async ({ page }) => {
+  await mock(page)
+  const frame = await openBackTestApp(page), body = frame.locator('body')
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('2')
+  await page.evaluate(() => { history.back(); setTimeout(() => history.back(), 0) })
+  await expect.poll(() => body.getAttribute('data-back-count')).toBe('2')
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('0')
+  await expect(page.locator('iframe')).toHaveCount(1)
+})
+
+test('应用自行关闭一层后下一次返回直达宿主路由', async ({ page }) => {
+  await mock(page)
+  const frame = await openBackTestApp(page), body = frame.locator('body')
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('1')
+  await frame.getByRole('button', { name: '关闭应用内层' }).click()
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('0')
+  await page.goBack()
+  await expect(page.locator('iframe')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: '应用中心' })).toBeVisible()
+})
+
+test('宿主底部标签直接切换，返回时不经过应用残留层级', async ({ page }) => {
+  await mock(page)
+  const frame = await openBackTestApp(page)
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await expect.poll(() => frame.locator('body').getAttribute('data-reported-depth')).toBe('2')
+  await page.getByRole('navigation', { name: '主导航' }).getByText('我的', { exact: true }).click()
+  await expect(page).toHaveURL(/\/admin\/me$/)
+  await expect(page.locator('iframe')).toHaveCount(0)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/admin\/apps\/ios-back-test$/)
+  await expect(page.frameLocator('iframe').getByText('返回应用已渲染')).toBeVisible()
+  await expect.poll(() => page.frameLocator('iframe').locator('body').getAttribute('data-reported-depth')).toBe(null)
+  await page.goBack()
+  await expect(page.locator('iframe')).toHaveCount(0)
+  await expect(page).toHaveURL(/\/admin\/apps$/)
+})
+
+test('应用层之上的宿主授权弹层先响应系统返回', async ({ page }) => {
+  await mock(page)
+  const frame = await openBackTestApp(page), body = frame.locator('body')
+  await frame.getByRole('button', { name: '打开应用内层' }).click()
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('1')
+  await frame.getByRole('button', { name: '打开宿主授权层' }).click()
+  await expect(page.locator('.responsive-panel')).toBeVisible()
+  await page.goBack()
+  await expect(page.locator('.responsive-panel')).toBeHidden()
+  await expect(page.locator('iframe')).toHaveCount(1)
+  await expect.poll(() => body.getAttribute('data-back-count')).toBe('0')
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('1')
+  await page.goBack()
+  await expect.poll(() => body.getAttribute('data-back-count')).toBe('1')
+  await expect.poll(() => body.getAttribute('data-reported-depth')).toBe('0')
 })
 
 test('从主屏幕固定入口重新打开时恢复上次文件目录与收藏视图', async ({ page }) => {

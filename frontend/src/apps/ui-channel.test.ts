@@ -3,7 +3,7 @@ import { createUiChannel, type UiHandlers } from './ui-channel'
 import { UI_CHANNEL, LIMITS, type UiMessage } from './contract'
 function fixture() {
   const post = vi.fn(), frame = { postMessage: post } as unknown as Window
-  const handlers: UiHandlers = { immersive: vi.fn(async () => undefined), title: vi.fn(), pick: vi.fn(async () => null), scope: vi.fn(async () => null), task: vi.fn(), closeSession: vi.fn(async () => undefined), leave: vi.fn(async () => undefined) }
+  const handlers: UiHandlers = { immersive: vi.fn(async () => undefined), title: vi.fn(), pick: vi.fn(async () => null), scope: vi.fn(async () => null), task: vi.fn(), backDepth: vi.fn(), closeSession: vi.fn(async () => undefined), leave: vi.fn(async () => undefined) }
   const channel = createUiChannel(() => frame, 'nonce', handlers)
   const send = (method: string, params?: unknown, extra: Record<string, unknown> = {}) => channel.receive(new MessageEvent('message', { source: frame, origin: 'null', data: { type: 'request', channel: UI_CHANNEL, nonce: 'nonce', id: 'request', request: { method, ...(params === undefined ? {} : { params }) }, ...extra } }))
   return { frame, post, handlers, channel, send }
@@ -25,6 +25,17 @@ describe('隔离页面界面通道', () => {
     await state.send('ui.set_immersive', { active: true, background: 'url(https://outside.invalid)' }); expect(state.handlers.immersive).not.toHaveBeenCalled()
     await state.send('ui.set_title', { title: '汉'.repeat(41) }); expect(state.handlers.title).not.toHaveBeenCalled()
     await state.send('ui.pick_directory', []); expect(state.handlers.pick).not.toHaveBeenCalled()
+  })
+  it('返回层数应答先于历史项处理，拒绝超出契约的深度并忽略旧 nonce', async () => {
+    const state = fixture(), order: string[] = []
+    state.post.mockImplementation(() => { order.push('ack') })
+    state.handlers.backDepth = vi.fn(depth => { order.push(`depth:${depth}`) })
+    await state.send('ui.set_back_depth', { depth: 2 })
+    expect(order).toEqual(['ack', 'depth:2'])
+    await state.send('ui.set_back_depth', { depth: 17 })
+    expect(state.handlers.backDepth).toHaveBeenCalledTimes(1)
+    await state.send('ui.set_back_depth', { depth: 1 }, { nonce: 'old' })
+    expect(state.handlers.backDepth).toHaveBeenCalledTimes(1)
   })
   it('目录选择可取消，不把选择当成授权；同一时间只开一个选择窗口', async () => {
     const state = fixture(); let selected: ((value: null) => void) | undefined

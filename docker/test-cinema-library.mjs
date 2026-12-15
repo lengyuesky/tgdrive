@@ -90,7 +90,7 @@ try {
   let browserFailure
   try {
     await run('npm', ['exec', '--', 'playwright', 'test', '--config', 'playwright.integration.config.ts', '--browser', values.browser], 'browser.log', {
-      cwd: join(root, 'frontend'), env: { ...process.env, TGDRIVE_SYNTHETIC_ORIGIN: `http://${binding}`, TGDRIVE_CINEMA_INITIAL_VERSION: ready.initial_version, TGDRIVE_CINEMA_UPGRADE_VERSION: ready.upgrade_version ?? '', PLAYWRIGHT_OUTPUT_DIR: join(output, 'browser-results') },
+      cwd: join(root, 'frontend'), env: { ...process.env, TGDRIVE_BROWSER: values.browser, TGDRIVE_SYNTHETIC_ORIGIN: `http://${binding}`, TGDRIVE_CINEMA_INITIAL_VERSION: ready.initial_version, TGDRIVE_CINEMA_UPGRADE_VERSION: ready.upgrade_version ?? '', PLAYWRIGHT_OUTPUT_DIR: join(output, 'browser-results') },
     })
   } catch (error) { browserFailure = error }
   finally { await writeFile(join(work, 'done'), 'done\n') }

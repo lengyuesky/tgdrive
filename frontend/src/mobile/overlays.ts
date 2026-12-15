@@ -14,6 +14,15 @@ let pendingHistoryPops = 0
 let historySequence = 0
 const staleOverlayEntries = new Set<number>()
 const OVERLAY_HISTORY_KEY = '__tgdriveOverlay'
+const APP_BACK_HISTORY_KEY = '__tgdriveAppBack'
+let appBackSession = 0
+let appBackSessionActive = false
+let appBackActualDepth = 0
+let appBackTargetDepth = 0
+let appBackOnBack: (() => void) | undefined
+let appBackCleanupPending = false
+let appBackClearingSession = false
+const appBackCleanupWaiters: Array<() => void> = []
 
 function pushOverlayHistoryEntry(): number | undefined {
   try {
@@ -31,6 +40,63 @@ function overlayHistoryToken(state: unknown) {
   const token = (state as Record<string, unknown>)[OVERLAY_HISTORY_KEY]
   return typeof token === 'number' ? token : undefined
 }
+function applicationBackDepth(state: unknown): number | undefined {
+  if (!state || typeof state !== 'object') return undefined
+  const marker = (state as Record<string, unknown>)[APP_BACK_HISTORY_KEY]
+  if (!marker || typeof marker !== 'object') return undefined
+  const value = marker as { session?: unknown; depth?: unknown }
+  return appBackSessionActive && value.session === appBackSession && Number.isInteger(value.depth) && Number(value.depth) >= 0 && Number(value.depth) <= 16
+    ? Number(value.depth) : undefined
+}
+function pushApplicationBackEntry(depth: number) {
+  const current = window.history.state
+  const state: Record<string, unknown> = current && typeof current === 'object' && !Array.isArray(current)
+    ? { ...current as Record<string, unknown> } : {}
+  state[APP_BACK_HISTORY_KEY] = { session: appBackSession, depth }
+  window.history.pushState(state, '', window.location.href)
+}
+function settleApplicationBackCleanup() {
+  if (appBackCleanupPending || appBackActualDepth !== appBackTargetDepth || layers.length || pendingHistoryPops) return
+  if (appBackClearingSession) { appBackSessionActive = false; appBackClearingSession = false; appBackOnBack = undefined }
+  for (const resolve of appBackCleanupWaiters.splice(0)) resolve()
+}
+function reconcileApplicationBackDepth() {
+  if (layers.length || pendingHistoryPops || appBackCleanupPending) return
+  if (appBackActualDepth < appBackTargetDepth) {
+    while (appBackActualDepth < appBackTargetDepth) {
+      const next = appBackActualDepth + 1
+      pushApplicationBackEntry(next)
+      appBackActualDepth = next
+    }
+  } else if (appBackActualDepth > appBackTargetDepth) {
+    appBackCleanupPending = true
+    try { window.history.go(appBackTargetDepth - appBackActualDepth) }
+    catch (error) { appBackCleanupPending = false; throw error }
+    return
+  }
+  settleApplicationBackCleanup()
+}
+function scheduleApplicationBackReconciliation() {
+  queueMicrotask(() => { try { reconcileApplicationBackDepth() } catch { settleApplicationBackCleanup() } })
+}
+/** 按绝对深度代管应用历史项；重复报告不会改变历史。 */
+export function setApplicationBackDepth(depth: number, onBack: () => void) {
+  if (!Number.isInteger(depth) || depth < 0 || depth > 16) throw new RangeError('应用返回层数无效')
+  if (!appBackSessionActive) { appBackSession++; appBackSessionActive = true }
+  appBackOnBack = onBack
+  appBackTargetDepth = depth
+  reconcileApplicationBackDepth()
+}
+/** 离开应用时静默回收应用历史项，额外清理跨源 iframe 自身历史残留。 */
+export function clearApplicationBackDepth(): Promise<void> {
+  if (!appBackSessionActive && !appBackCleanupPending) return Promise.resolve()
+  appBackClearingSession = true
+  appBackOnBack = undefined
+  appBackTargetDepth = 0
+  const pending = new Promise<void>(resolve => appBackCleanupWaiters.push(resolve))
+  reconcileApplicationBackDepth()
+  return pending
+}
 
 /** 无上一个 SPA 路由时，主屏幕独立模式的返回手势也必须先关闭顶层弹层。 */
 if (typeof window !== 'undefined') {
@@ -46,20 +112,39 @@ if (typeof window !== 'undefined') {
         top.historyToken = pushOverlayHistoryEntry()
       }
       if (destinationToken !== undefined && staleOverlayEntries.delete(destinationToken)) window.history.back()
+      scheduleApplicationBackReconciliation()
       return
     }
     const top = layers.at(-1)
-    if (top?.historyToken !== undefined) {
-      top.historyToken = undefined
+    if (top) {
+      if (top.historyToken !== undefined) top.historyToken = undefined
       handlingHistoryBack = true
       try { closeTopOverlay() } finally { handlingHistoryBack = false }
       event.stopImmediatePropagation()
       if (destinationToken !== undefined && staleOverlayEntries.delete(destinationToken)) window.history.back()
+      scheduleApplicationBackReconciliation()
+      return
+    }
+    if (appBackCleanupPending) {
+      appBackActualDepth = applicationBackDepth(event.state) ?? 0
+      appBackCleanupPending = false
+      event.stopImmediatePropagation()
+      scheduleApplicationBackReconciliation()
       return
     }
     if (destinationToken !== undefined && staleOverlayEntries.delete(destinationToken)) {
       event.stopImmediatePropagation()
       window.history.back()
+      scheduleApplicationBackReconciliation()
+      return
+    }
+    if (appBackOnBack && appBackActualDepth > 0) {
+      appBackActualDepth = applicationBackDepth(event.state) ?? Math.max(0, appBackActualDepth - 1)
+      appBackTargetDepth = appBackActualDepth
+      const notify = appBackOnBack
+      event.stopImmediatePropagation()
+      notify()
+      scheduleApplicationBackReconciliation()
     }
   }, true)
 }

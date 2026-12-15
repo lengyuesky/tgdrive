@@ -7,6 +7,7 @@ export interface UiHandlers {
   pick(initial: string | undefined, signal: AbortSignal): Promise<FileNode | null>
   scope(request: ScopeAuthorizationRequest, signal: AbortSignal): Promise<ScopeInfo | null>
   task(progress: TaskProgress): void
+  backDepth?(depth: number): void
   closeSession(): Promise<void>
   leave(): Promise<void>
 }
@@ -36,14 +37,17 @@ export function createUiChannel(frame: () => Window | null, nonce: string, handl
     })()
     return closing
   }
-  async function execute(raw: Record<string, unknown>, signal: AbortSignal): Promise<UiValue> {
-    if (['ui.set_immersive', 'ui.set_title', 'ui.pick_directory', 'ui.request_scope', 'ui.task', 'ui.closed'].includes(String(raw.method)) && !object(raw.params)) throw failure('invalid_request', '界面方法参数必须是对象', '')
+  async function execute(raw: Record<string, unknown>, signal: AbortSignal, afterReply: (operation: () => void) => void): Promise<UiValue> {
+    if (['ui.set_immersive', 'ui.set_back_depth', 'ui.set_title', 'ui.pick_directory', 'ui.request_scope', 'ui.task', 'ui.closed'].includes(String(raw.method)) && !object(raw.params)) throw failure('invalid_request', '界面方法参数必须是对象', '')
     const request = raw as unknown as UiRequest
     const params = 'params' in raw && object(raw.params) ? raw.params : {}
     switch (request.method) {
       case 'ui.set_immersive':
         if (typeof params.active !== 'boolean' || (params.background != null && (typeof params.background !== 'string' || !new RegExp(`^#[0-9a-fA-F]{${LIMITS.IMMERSIVE_COLOR_HEX_DIGITS}}$`).test(params.background)))) throw failure('invalid_request', '沉浸背景只能使用六位十六进制颜色', '')
         await handlers.immersive(params.active, params.background as string | undefined); break
+      case 'ui.set_back_depth':
+        if (!Number.isInteger(params.depth) || Number(params.depth) < 0 || Number(params.depth) > LIMITS.MAX_UI_BACK_DEPTH) throw failure('invalid_request', '应用返回层数必须是 0 到 16 的整数', '')
+        afterReply(() => handlers.backDepth?.(Number(params.depth))); break
       case 'ui.set_title':
         if (!plain(params.title, LIMITS.MAX_UI_TITLE_BYTES)) throw failure('invalid_request', '标题必须是有界纯文本', '')
         handlers.title(params.title); break
@@ -82,10 +86,12 @@ export function createUiChannel(frame: () => Window | null, nonce: string, handl
     if (pending.has(id)) { reply(failure('invalid_request', '请求标识正在等待应答', id), true); return }
     if (pending.size >= LIMITS.MAX_UI_REQUESTS) { reply(failure('quota_exceeded', '待应答界面请求已达上限', id), true); return }
     const controller = new AbortController(); pending.set(id, controller)
+    const afterReply: Array<() => void> = []
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(failure('request_timeout', '界面请求已超时', id)) }, LIMITS.UI_TIMEOUT_SECONDS * 1000) })
-      const value = await Promise.race([execute(data.request, controller.signal), timeout]); reply(value)
+      const value = await Promise.race([execute(data.request, controller.signal, operation => afterReply.push(operation)), timeout]); reply(value)
+      for (const operation of afterReply) { try { operation() } catch { /* 已应答后继续保持通道可用。 */ } }
       if (data.request.method === 'ui.close') await handlers.leave()
     } catch (error) { reply(object(error) && typeof error.code === 'string' ? error as unknown as ApiError : failure('internal_error', '界面操作失败', id), true) }
     finally { if (timer) clearTimeout(timer); pending.delete(id) }
