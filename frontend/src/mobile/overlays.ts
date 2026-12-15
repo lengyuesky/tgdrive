@@ -87,7 +87,7 @@ export function setApplicationBackDepth(depth: number, onBack: () => void) {
   appBackTargetDepth = depth
   reconcileApplicationBackDepth()
 }
-/** 离开应用时静默回收应用历史项，额外清理跨源 iframe 自身历史残留。 */
+/** 离开应用时静默回收宿主代管的应用历史项。 */
 export function clearApplicationBackDepth(): Promise<void> {
   if (!appBackSessionActive && !appBackCleanupPending) return Promise.resolve()
   appBackClearingSession = true

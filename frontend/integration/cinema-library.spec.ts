@@ -172,3 +172,58 @@ test('真实影视包的媒体库、授权和升级生命周期', async ({ page 
   expect(errors).toEqual([])
   expect(page.url()).not.toContain('session_token')
 })
+
+async function openCinemaWithFileHistory(page: Page) {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/admin/login')
+  await page.locator('input[autocomplete="username"]').fill('test')
+  await page.locator('input[autocomplete="current-password"]').fill('test-password')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await expect(page).toHaveURL(/\/admin\/files\//)
+  await page.getByRole('navigation', { name: '主导航' }).getByText('应用', { exact: true }).click()
+  await expect(page).toHaveURL(/\/admin\/apps$/)
+  const priorPage = page.url()
+  await page.getByRole('button', { name: '打开 影视', exact: true }).click()
+  const app = page.frameLocator('iframe')
+  await expect(app.locator('#new-library')).toBeVisible()
+  return { app, priorPage }
+}
+
+async function applicationBackDepth(page: Page) {
+  return page.evaluate(() => (history.state as { __tgdriveAppBack?: { depth: number } } | null)?.__tgdriveAppBack?.depth ?? 0)
+}
+
+async function expectCinemaExitHistory(page: Page, priorPage: string) {
+  await expect(page).toHaveURL(/\/admin\/apps$/)
+  await expect(page.getByRole('heading', { name: '应用中心', exact: true })).toBeVisible()
+  await expect(page.locator('iframe')).toHaveCount(0)
+  await page.goBack()
+  await expect(page, '退出后的第一次返回必须回到打开影视前的应用中心页面，不能多退或停在无效条目').toHaveURL(priorPage)
+  await expect(page.locator('iframe')).toHaveCount(0)
+}
+
+test('真实影视 SDK：两次自行关闭内层后退出，不误退宿主历史', async ({ page }) => {
+  const { app, priorPage } = await openCinemaWithFileHistory(page)
+  const baseline = await page.evaluate(() => history.length)
+  for (let round = 0; round < 2; round++) {
+    await app.locator('#more-toggle').click()
+    await expect(app.locator('#more-menu')).toBeVisible()
+    await expect.poll(() => applicationBackDepth(page)).toBe(1)
+    await app.locator('#more-cancel').click()
+    await expect(app.locator('#more-menu')).toBeHidden()
+    await expect.poll(() => applicationBackDepth(page)).toBe(0)
+  }
+  // 宿主已静默回收层级，但前进条目仍计入联合会话历史的 length。
+  expect(await page.evaluate(() => history.length)).toBeGreaterThan(baseline)
+  await app.locator('#mobile-exit').click()
+  await expectCinemaExitHistory(page, priorPage)
+})
+
+test('真实影视 SDK：仍有一层时直接从菜单退出，不误退宿主历史', async ({ page }) => {
+  const { app, priorPage } = await openCinemaWithFileHistory(page)
+  await app.locator('#more-toggle').click()
+  await expect(app.locator('#more-menu')).toBeVisible()
+  await expect.poll(() => applicationBackDepth(page)).toBe(1)
+  await app.locator('#more-exit').click()
+  await expectCinemaExitHistory(page, priorPage)
+})

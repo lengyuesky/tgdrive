@@ -259,7 +259,7 @@ test('应用容器在 iPhone WebKit 中实际渲染 iframe，普通与沉浸布�
   expect(state.errors).toEqual([])
 })
 
-test('关闭 iframe 自身历史后，第一次返回回到宿主应用中心且不经过死条目', async ({ page }) => {
+test('iframe 自行 pushState 后移除，联合历史仍保留宿主不可见的无效返回步骤', async ({ page }) => {
   const state = await mock(page)
   const app = {
     manifest: { id: 'ios-test', name: '历史测试应用', version: '1.0.0', description: '测试', contract: { major: 1, minor: 0 }, author: '测试', required_capabilities: [], open_with: { extensions: [], directories: false }, files: { read: true, write: false }, page: { entry: 'page/index.html' } },
@@ -278,15 +278,16 @@ test('关闭 iframe 自身历史后，第一次返回回到宿主应用中心且
     bootstrap: { contract: { major: 1, minor: 0 }, app: { id: 'ios-test', name: app.manifest.name, version: '1.0.0', generation: 'generation-1' }, session_token: 'test-session', expires_at: 0, host_origin: origin, api_base: `${origin}/admin/api/apps/v1/self`, backend_base: null, ui_nonce: 'nonce-history', theme: 'light', launch: { action: 'browse' } },
   } }))
   await page.route('**/admin/apps/assets/**', (route) => route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><meta charset="utf-8"></head><body><main>应用页面已打开</main><button id="close">关闭应用</button><script>
-    const initialHistoryLength=history.length
+    // 故意违反契约，验证 iframe 移除后这些项仍污染联合会话历史；不尝试补救。
     history.pushState({view:1},''); history.pushState({view:2},''); history.pushState({view:3},'')
     const send=(id,method,params)=>parent.postMessage({type:'request',channel:'tgdrive.ui.v1',nonce:'nonce-history',id,request:{method,params}},'*')
     document.querySelector('#close').onclick=()=>send('close-1','ui.close',undefined)
-    addEventListener('message',event=>{const notice=event.data?.notice;if(notice?.event==='ui.before_close'){const extra=history.length-initialHistoryLength;if(extra<=0){send('saved-1','ui.closed',{close_id:notice.data.close_id});return}const finish=()=>send('saved-1','ui.closed',{close_id:notice.data.close_id});addEventListener('popstate',finish,{once:true});history.go(-extra)}})
+    addEventListener('message',event=>{const notice=event.data?.notice;if(notice?.event==='ui.before_close')send('saved-1','ui.closed',{close_id:notice.data.close_id})})
   </script></body></html>` }))
   await page.route('**/admin/api/apps/v1/self/info', (route) => route.fulfill({ json: { session: 'ok' } }))
   await page.goto('/admin/files/')
   await page.getByRole('navigation', { name: '主导航' }).getByText('应用', { exact: true }).click()
+  const hostHistoryLength = await page.evaluate(() => history.length)
   await expect(page.getByRole('button', { name: '打开 历史测试应用' })).toBeVisible()
   await page.getByRole('button', { name: '打开 历史测试应用' }).click()
   const frame = page.frameLocator('iframe[title="历史测试应用"]')
@@ -294,13 +295,9 @@ test('关闭 iframe 自身历史后，第一次返回回到宿主应用中心且
   await frame.getByRole('button', { name: '关闭应用' }).click()
   await expect(page.getByRole('heading', { name: '应用中心' })).toBeVisible()
   await expect(page.locator('iframe')).toHaveCount(0)
-  const closedPosition = await page.evaluate(() => (history.state as { position?: number } | null)?.position)
-  if (typeof closedPosition !== 'number') throw new Error('关闭应用后的路由历史没有位置标记')
-  await page.evaluate(() => history.back())
-  await expect(page).toHaveURL(/\/admin\/apps$/)
-  await expect.poll(() => page.evaluate(() => (history.state as { position?: number } | null)?.position)).toBe(closedPosition - 1)
-  await page.evaluate(() => history.back())
-  await expect(page).toHaveURL(/\/admin\/files\/$/)
+  // 违反契约的 iframe pushState 在移除后仍占据联合会话历史；宿主看不见这些无效步骤，也不尝试补救。
+  expect(await page.evaluate(() => history.length)).toBeGreaterThan(hostHistoryLength)
+  expect(await page.evaluate(() => location.pathname)).toBe('/admin/apps')
   expect(state.errors).toEqual([])
 })
 
