@@ -8,8 +8,8 @@
     <div class="note">
       <el-icon><InfoFilled /></el-icon>
       <div>
-        一次只生成一份 SQLite 一致性快照,并同时上传到所有已启用渠道;
-        每个渠道独立滚动保留最近 7 份。
+        每日任务分别归档主库和插件数据,各渠道只上传到期且有变化的类别。
+        每个渠道、类别各保留最近 7 份。
       </div>
     </div>
 
@@ -33,13 +33,6 @@
         :help="`每 24 小时备份到所有启用渠道,失败渠道每 30 分钟单独重试。${backupLastTs ? `最近成功:${fmtTime(backupLastTs)}` : '还没备份过。'}`"
       >
         <el-switch v-model="extras.backup_auto" />
-      </SettingField>
-      <SettingField
-        label="无变化时跳过"
-        inline
-        help="开启后仅在数据库内容(文件、目录、分享、后台设置等)变化时执行每日备份;收件进度、维护日志等运行时状态不算变化。各渠道独立判定,手动「立即备份」与失败渠道重试不受影响。"
-      >
-        <el-switch v-model="extras.backup_skip_if_unchanged" :disabled="!extras.backup_auto" />
       </SettingField>
       <SettingField label="备份加密密码" wide>
         <el-input

@@ -156,7 +156,11 @@ pub(super) fn remove_candidate(root: &Path) -> anyhow::Result<()> {
 pub(super) async fn candidate_digest(root: &Path) -> anyhow::Result<String> {
     let apps = root.join("candidate-apps");
     if apps.is_dir() {
-        Ok(crate::apps::archive::bundle_digest(&root.join("candidate.db"), &apps).await?)
+        Ok(Box::pin(crate::apps::archive::bundle_digest(
+            &root.join("candidate.db"),
+            &apps,
+        ))
+        .await?)
     } else {
         digest(&root.join("candidate.db")).await
     }
@@ -414,7 +418,7 @@ async fn apply(
 ) -> anyhow::Result<()> {
     let candidate = root.join("candidate.db");
     anyhow::ensure!(
-        journal.digest.as_deref() == Some(&candidate_digest(root).await?),
+        journal.digest.as_deref() == Some(&Box::pin(candidate_digest(root)).await?),
         "候选摘要不一致"
     );
     // pending 阶段发生崩溃可安全重做快照，仍未替换旧库。
@@ -452,12 +456,12 @@ async fn apply(
             .ok_or_else(|| anyhow::anyhow!("主库路径编码无效"))?,
     )
     .await?;
-    let app_snapshot = crate::apps::archive::snapshot_apps(
+    let app_snapshot = Box::pin(crate::apps::archive::snapshot_apps(
         &live,
         db_path.to_str().unwrap(),
         &rollback_path,
         &rollback_apps,
-    )
+    ))
     .await;
     live.close().await;
     app_snapshot?;

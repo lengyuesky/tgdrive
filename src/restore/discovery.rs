@@ -36,6 +36,7 @@ impl Discovery {
                     TelegramBackupRecord {
                         name: part.base.clone(),
                         messages: Vec::new(),
+                        category: crate::backup::BackupCategory::Full,
                     },
                     Vec::new(),
                 )

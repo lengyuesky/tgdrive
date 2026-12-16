@@ -133,6 +133,7 @@ mod tests {
     struct DeleteOnlyTg {
         deleted: std::sync::Mutex<Vec<i64>>,
         backups: std::sync::Mutex<Vec<Vec<u8>>>,
+        backup_names: std::sync::Mutex<Vec<String>>,
         allow_backup: bool,
     }
 
@@ -140,7 +141,7 @@ mod tests {
     impl TgApi for DeleteOnlyTg {
         async fn send_document(
             &self,
-            _: &str,
+            file_name: &str,
             _: Option<String>,
             _: Option<&bytes::Bytes>,
             body: &UploadBody,
@@ -155,6 +156,7 @@ mod tests {
             assert_eq!(bytes.len() as u64, body.len());
             let mut backups = self.backups.lock().unwrap();
             backups.push(bytes);
+            self.backup_names.lock().unwrap().push(file_name.to_owned());
             Ok(TgMessage {
                 message_id: backups.len() as i64,
                 file_id: format!("backup-{}", backups.len()),
@@ -463,10 +465,10 @@ mod tests {
         );
     }
 
-    /// 本地 mock S3：只计数收到的 PUT，验证 tick 是否真的投递了快照。
+    /// 本地 mock S3：记录每次 PUT 的对象名，验证只上传变化类别。
     async fn mock_s3_server() -> (
         String,
-        std::sync::Arc<std::sync::Mutex<Vec<()>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
         use axum::body::to_bytes;
@@ -480,7 +482,7 @@ mod tests {
                 let (parts, body) = request.into_parts();
                 let _ = to_bytes(body, usize::MAX).await.unwrap();
                 if parts.method == axum::http::Method::PUT {
-                    state.lock().unwrap().push(());
+                    state.lock().unwrap().push(parts.uri.path().to_owned());
                 }
                 StatusCode::OK
             }
@@ -493,7 +495,7 @@ mod tests {
         (format!("http://{address}"), puts, task)
     }
 
-    async fn enable_skip_backup(f: &Fixture, s3_endpoint: &str) {
+    async fn enable_auto_backup(f: &Fixture, s3_endpoint: &str) {
         // 只用 S3 渠道验证，显式关闭默认开启的 Telegram 渠道（测试环境未配置存储）。
         f.vfs
             .db
@@ -503,11 +505,6 @@ mod tests {
         f.vfs
             .db
             .setting_set("extra.backup_auto", "1")
-            .await
-            .unwrap();
-        f.vfs
-            .db
-            .setting_set("extra.backup_skip_if_unchanged", "1")
             .await
             .unwrap();
         f.vfs
@@ -537,77 +534,101 @@ mod tests {
             .unwrap();
     }
 
-    /// 把 S3 渠道的上次成功时间改到 25 小时前，模拟「该投递了」。
+    /// 把 S3 两个类别的上次成功时间改到 25 小时前，模拟「该投递了」。
     async fn expire_s3_last_ts(f: &Fixture) {
-        sqlx::query(
-            "INSERT INTO settings (k, v) VALUES ('extra.backup_s3_last_ts', ?)
-             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-        )
-        .bind(crate::db::now_ts() - 25 * 3600)
-        .execute(&f.raw)
-        .await
-        .unwrap();
+        let expired = (crate::db::now_ts() - 25 * 3600).to_string();
+        for key in [
+            "extra.backup_s3_main_last_ts",
+            "extra.backup_s3_apps_last_ts",
+        ] {
+            sqlx::query(
+                "INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            )
+            .bind(key)
+            .bind(&expired)
+            .execute(&f.raw)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn expire_telegram_category_times(db: &Db) {
+        let expired = (now_ts() - 25 * 3600).to_string();
+        for key in [
+            "extra.backup_telegram_main_last_ts",
+            "extra.backup_telegram_apps_last_ts",
+        ] {
+            db.setting_set(key, &expired).await.unwrap();
+        }
     }
 
     #[tokio::test]
-    async fn auto_backup_skips_when_data_revision_unchanged() {
+    async fn auto_backup_uploads_only_the_changed_category() {
         let _guard = BACKUP_TEST_LOCK.lock().await;
         let f = fixture().await;
         let (endpoint, puts, server) = mock_s3_server().await;
-        enable_skip_backup(&f, &endpoint).await;
+        enable_auto_backup(&f, &endpoint).await;
 
-        // 首次：从未成功备份（基准为 None），视为已变化，正常投递并记录基准。
+        // 首次：主库和插件数据类别都没有基准，各上传一份。
         expire_s3_last_ts(&f).await;
         tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(puts.lock().unwrap().len(), 1);
+        assert_eq!(puts.lock().unwrap().len(), 2);
         let stored = f
             .vfs
             .db
-            .setting_get("extra.backup_s3_data_revision")
+            .setting_get("extra.backup_s3_main_revision")
             .await
             .unwrap();
         assert!(stored.is_some(), "成功后应记录修订号基准");
+        assert!(
+            puts.lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.contains("host-backup"))
+        );
+        assert!(
+            puts.lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.contains("apps-backup"))
+        );
 
         // 数据无变化：同样到期，但基准一致，本轮跳过。
         let logs_before = f.logs().await;
         expire_s3_last_ts(&f).await;
         tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(puts.lock().unwrap().len(), 1, "数据库无变化时不应重复投递");
+        assert_eq!(puts.lock().unwrap().len(), 2, "数据库无变化时不应重复投递");
         assert_eq!(f.logs().await, logs_before, "跳过的轮次不应新增备份日志");
 
         // 数据变化（新建目录）：基准失效，恢复投递并更新基准。
         expire_s3_last_ts(&f).await;
         f.vfs.mkdir("/新目录").await.unwrap();
         tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(puts.lock().unwrap().len(), 2);
-        let after = f.vfs.db.data_revision().await.unwrap();
+        assert_eq!(puts.lock().unwrap().len(), 3);
+        assert!(puts.lock().unwrap().last().unwrap().contains("host-backup"));
+        let after = f.vfs.db.backup_category_revisions().await.unwrap().0;
         let stored = f
             .vfs
             .db
-            .setting_get("extra.backup_s3_data_revision")
+            .setting_get("extra.backup_s3_main_revision")
             .await
             .unwrap()
             .unwrap();
-        let baseline: serde_json::Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(
-            baseline["revision"].as_i64(),
-            Some(after),
-            "变化后应把基准更新到最新修订号"
-        );
+        let baseline: i64 = serde_json::from_str(&stored).unwrap();
+        assert_eq!(baseline, after, "变化后应把基准更新到最新修订号");
 
-        // 无基准的渠道（新启用或从未成功）即使数据无变化也必须拿到第一份备份：
-        // 直接清掉基准键模拟（该键在排除清单里，删除不改变修订号）。
+        // 主库类别无基准时必须先上传主库归档。
         f.vfs
             .db
-            .setting_del("extra.backup_s3_data_revision")
+            .setting_del("extra.backup_s3_main_revision")
             .await
             .unwrap();
         expire_s3_last_ts(&f).await;
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(
             puts.lock().unwrap().len(),
-            3,
-            "基准缺失的渠道视为已变化，必须投递"
+            4,
+            "主库基准缺失时必须投递主库归档"
         );
         server.abort();
     }
@@ -621,9 +642,6 @@ mod tests {
         let f = fixture_with_backups(true).await;
         let db = &f.vfs.db;
         db.setting_set("extra.backup_auto", "1").await.unwrap();
-        db.setting_set("extra.backup_skip_if_unchanged", "1")
-            .await
-            .unwrap();
 
         // 只创建本地应用库，不启动应用后端，也不连接任何远端服务。
         let identity = backend_system::identity(db, "backup-app").await.unwrap();
@@ -671,10 +689,24 @@ mod tests {
             .unwrap();
         stable.close().await.unwrap();
         let revision = db.data_revision().await.unwrap();
+        let main_revision = db.backup_category_revisions().await.unwrap().0;
 
-        // 首次必须拿到备份；投递替身只读取本地临时文件。
+        // 首次必须分别拿到主库和插件数据归档；投递替身只读取本地临时文件。
         tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(f.tg.backups.lock().unwrap().len(), 1);
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 2);
+        {
+            let names = f.tg.backup_names.lock().unwrap();
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.starts_with("tgdrive-host-backup-"))
+            );
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.starts_with("tgdrive-apps-backup-"))
+            );
+        }
         assert_eq!(db.data_revision().await.unwrap(), revision);
         assert!(f.logs().await.iter().any(|log| log.contains("无可比基准")));
 
@@ -689,16 +721,13 @@ mod tests {
         db.append_backend_log("info", "维护", "没有新增文件")
             .await
             .unwrap();
-        let expired = (now_ts() - 25 * 3600).to_string();
-        db.setting_set("extra.backup_telegram_last_ts", &expired)
-            .await
-            .unwrap();
+        expire_telegram_category_times(db).await;
         let logs_before = f.logs().await;
         assert_eq!(db.data_revision().await.unwrap(), revision);
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(
             f.tg.backups.lock().unwrap().len(),
-            1,
+            2,
             "应用库存在但内容未变时不应重复备份"
         );
         assert_eq!(f.logs().await, logs_before);
@@ -707,10 +736,10 @@ mod tests {
         let mut reopened = f.vfs.clone();
         reopened.db = Db::open(&f.runtime.env.db_path).await.unwrap();
         tick(&reopened, &f.runtime).await.unwrap();
-        assert_eq!(f.tg.backups.lock().unwrap().len(), 1);
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 2);
         reopened.db.close().await;
 
-        // 应用的真实写入只落在 WAL；主库 revision 和应用 .sqlite3 文件均未变。
+        // 应用的真实写入只落在 WAL；主库修订和应用 .sqlite3 文件均未变。
         let main_bytes = std::fs::read(&app_path).unwrap();
         sqlx::query("UPDATE fixture SET value = 'changed in WAL'")
             .execute(&mut app)
@@ -721,57 +750,68 @@ mod tests {
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(
             f.tg.backups.lock().unwrap().len(),
-            2,
-            "应用业务数据变化时不能只按主库修订号跳过"
+            3,
+            "插件数据变化时只需上传插件归档"
+        );
+        assert!(
+            f.tg.backup_names
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("tgdrive-apps-backup-")
         );
         let logs = f.logs().await;
         let reason = logs
             .iter()
-            .find(|log| log.contains("应用库摘要变化"))
+            .find(|log| log.contains("插件数据摘要变化"))
             .unwrap();
-        assert!(reason.ends_with("应用库摘要变化：backup-app"), "{reason}");
-        assert!(!reason.contains("主库 revision"), "{reason}");
+        assert!(reason.contains("插件数据摘要变化：backup-app"), "{reason}");
+        assert!(reason.contains("插件数据·Telegram 频道"), "{reason}");
         assert!(!reason.contains("stable-app"), "{reason}");
 
         // 成功后以实际快照更新基准，下一天再次无变化则继续跳过。
-        db.setting_set("extra.backup_telegram_last_ts", &expired)
-            .await
-            .unwrap();
+        expire_telegram_category_times(db).await;
         tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(f.tg.backups.lock().unwrap().len(), 2);
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 3);
         app.close().await.unwrap();
 
         // 关闭连接触发 WAL checkpoint 不改变业务内容，不应误判为新的变化。
         tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(f.tg.backups.lock().unwrap().len(), 2);
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 3);
 
         // 主库未变时，应用库从存在到缺失、再出现也必须分别更新备份。
         let saved = app_dir.join("saved.sqlite3");
         std::fs::rename(&app_path, &saved).unwrap();
-        tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(f.tg.backups.lock().unwrap().len(), 3);
-        db.setting_set("extra.backup_telegram_last_ts", &expired)
-            .await
-            .unwrap();
-        tick(&f.vfs, &f.runtime).await.unwrap();
-        assert_eq!(f.tg.backups.lock().unwrap().len(), 3);
-        std::fs::rename(&saved, &app_path).unwrap();
+        expire_telegram_category_times(db).await;
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(f.tg.backups.lock().unwrap().len(), 4);
-        assert_eq!(db.data_revision().await.unwrap(), revision);
-
-        db.setting_set("extra.backup_telegram_last_ts", &expired)
-            .await
-            .unwrap();
-        f.vfs.mkdir("/host-change").await.unwrap();
-        let after = db.data_revision().await.unwrap();
+        expire_telegram_category_times(db).await;
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 4);
+        std::fs::rename(&saved, &app_path).unwrap();
+        expire_telegram_category_times(db).await;
         tick(&f.vfs, &f.runtime).await.unwrap();
         assert_eq!(f.tg.backups.lock().unwrap().len(), 5);
+        assert_eq!(db.data_revision().await.unwrap(), revision);
+
+        expire_telegram_category_times(db).await;
+        f.vfs.mkdir("/host-change").await.unwrap();
+        let after = db.backup_category_revisions().await.unwrap().0;
+        tick(&f.vfs, &f.runtime).await.unwrap();
+        assert_eq!(f.tg.backups.lock().unwrap().len(), 6);
         assert!(
-            f.logs()
-                .await
-                .iter()
-                .any(|log| { log.ends_with(&format!("主库 revision {revision} → {after}")) })
+            f.tg.backup_names
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("tgdrive-host-backup-")
+        );
+        assert!(
+            f.logs().await.iter().any(|log| {
+                log.ends_with(&format!("主库 revision {main_revision} → {after}"))
+            })
         );
     }
 
@@ -816,7 +856,7 @@ mod tests {
             .await
             .unwrap();
         let (endpoint, puts, server) = mock_s3_server().await;
-        enable_skip_backup(&f, &endpoint).await;
+        enable_auto_backup(&f, &endpoint).await;
         expire_s3_last_ts(&f).await;
 
         tick(&f.vfs, &f.runtime).await.unwrap();
@@ -824,7 +864,11 @@ mod tests {
         assert!(f.vfs.db.upload_sessions().await.unwrap().is_empty());
         assert!(f.vfs.db.trash_list().await.unwrap().is_empty());
         assert!(matches!(f.vfs.db.node(old).await, Err(AppError::NotFound)));
-        assert_eq!(puts.lock().unwrap().len(), 1, "维护后应投递数据库备份");
+        assert_eq!(
+            puts.lock().unwrap().len(),
+            2,
+            "维护后应分别投递主库与插件数据备份"
+        );
         let logs = f.logs().await;
         assert!(logs.iter().any(|log| log.contains("清理过期断点续传任务")));
         assert!(logs.iter().any(|log| log.contains("回收站超期清理")));

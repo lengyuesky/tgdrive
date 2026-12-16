@@ -515,6 +515,7 @@ async fn prepare_is_single_flight_and_cancel_releases_backup_mutex() {
             storage_target_id: target.id,
             message_id: 9,
         }],
+        category: crate::backup::BackupCategory::Full,
     };
     state
         .vfs

@@ -101,6 +101,17 @@ async fn downloaded_plain_archive_restores_kv_application_database_and_fresh_gen
         .unwrap();
     let backup = output.path().join("download.tar");
     std::fs::write(&backup, bytes).unwrap();
+    let extracted = tempfile::tempdir().unwrap();
+    assert_eq!(
+        archive::extract(
+            &backup,
+            &extracted.path().join("host.sqlite3"),
+            &extracted.path().join("apps"),
+        )
+        .await
+        .unwrap(),
+        archive::ArchiveKind::Full
+    );
     let old_generation = run.caller.generation.clone();
     platform.backends.stop("test-backend").await.unwrap();
     let cache = platform

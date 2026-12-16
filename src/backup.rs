@@ -53,23 +53,54 @@ impl Destination {
         }
     }
 
-    fn last_key(self) -> &'static str {
+    fn revision_key(self, category: BackupCategory) -> &'static str {
         match self {
-            Self::Telegram => "extra.backup_telegram_last_ts",
-            Self::Webdav => "extra.backup_webdav_last_ts",
-            Self::S3 => "extra.backup_s3_last_ts",
+            Self::Telegram => match category {
+                BackupCategory::Full => "extra.backup_telegram_data_revision",
+                BackupCategory::Main => "extra.backup_telegram_main_revision",
+                BackupCategory::Apps => "extra.backup_telegram_apps_revision",
+            },
+            Self::Webdav => match category {
+                BackupCategory::Full => "extra.backup_webdav_data_revision",
+                BackupCategory::Main => "extra.backup_webdav_main_revision",
+                BackupCategory::Apps => "extra.backup_webdav_apps_revision",
+            },
+            Self::S3 => match category {
+                BackupCategory::Full => "extra.backup_s3_data_revision",
+                BackupCategory::Main => "extra.backup_s3_main_revision",
+                BackupCategory::Apps => "extra.backup_s3_apps_revision",
+            },
         }
     }
 
-    /// 「无变化跳过」的基准：该渠道上次成功备份的主库修订号与应用库摘要。
-    /// 按渠道独立记录，失败渠道不会拖累健康渠道的跳过判定。
-    fn revision_key(self) -> &'static str {
+    fn last_key(self, category: BackupCategory) -> &'static str {
         match self {
-            Self::Telegram => "extra.backup_telegram_data_revision",
-            Self::Webdav => "extra.backup_webdav_data_revision",
-            Self::S3 => "extra.backup_s3_data_revision",
+            Self::Telegram => match category {
+                BackupCategory::Full => "extra.backup_telegram_last_ts",
+                BackupCategory::Main => "extra.backup_telegram_main_last_ts",
+                BackupCategory::Apps => "extra.backup_telegram_apps_last_ts",
+            },
+            Self::Webdav => match category {
+                BackupCategory::Full => "extra.backup_webdav_last_ts",
+                BackupCategory::Main => "extra.backup_webdav_main_last_ts",
+                BackupCategory::Apps => "extra.backup_webdav_apps_last_ts",
+            },
+            Self::S3 => match category {
+                BackupCategory::Full => "extra.backup_s3_last_ts",
+                BackupCategory::Main => "extra.backup_s3_main_last_ts",
+                BackupCategory::Apps => "extra.backup_s3_apps_last_ts",
+            },
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackupCategory {
+    #[default]
+    Full,
+    Main,
+    Apps,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,6 +137,8 @@ pub struct BackupLastTimes {
 pub struct DestinationOutcome {
     pub kind: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parts: Option<u64>,
@@ -130,6 +163,7 @@ struct Snapshot {
     len: u64,
     name: String,
     ts: i64,
+    category: BackupCategory,
     /// 实际归档覆盖的主库修订号与应用库一致快照摘要；并发写入留待次日补备。
     revision: BackupRevision,
 }
@@ -138,6 +172,14 @@ struct Snapshot {
 struct BackupRevision {
     revision: i64,
     apps: crate::apps::archive::DatabaseDigests,
+    #[serde(default)]
+    app_revision: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct AppsRevision {
+    revision: i64,
+    digests: crate::apps::archive::DatabaseDigests,
 }
 
 impl BackupRevision {
@@ -167,7 +209,61 @@ impl BackupRevision {
                 .join(", ");
             reasons.push(format!("应用库摘要变化：{ids}"));
         }
+        if baseline.app_revision != self.app_revision {
+            reasons.push(format!(
+                "插件配置修订 {} → {}",
+                baseline.app_revision, self.app_revision
+            ));
+        }
         (!reasons.is_empty()).then(|| reasons.join("；"))
+    }
+
+    fn category_change_reason(
+        &self,
+        category: BackupCategory,
+        baseline: Option<&str>,
+    ) -> Option<String> {
+        match category {
+            BackupCategory::Full => self.change_reason(baseline),
+            BackupCategory::Main => {
+                let baseline = baseline.and_then(|value| serde_json::from_str::<i64>(value).ok());
+                match baseline {
+                    Some(value) if value == self.revision => None,
+                    Some(value) => Some(format!("主库 revision {value} → {}", self.revision)),
+                    None => Some("主库无可比基准，先备份一次".into()),
+                }
+            }
+            BackupCategory::Apps => {
+                let baseline =
+                    baseline.and_then(|value| serde_json::from_str::<AppsRevision>(value).ok());
+                match baseline {
+                    Some(value)
+                        if value.digests == self.apps && value.revision == self.app_revision =>
+                    {
+                        None
+                    }
+                    Some(value) => {
+                        let ids = value
+                            .digests
+                            .apps
+                            .keys()
+                            .chain(self.apps.apps.keys())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .filter(|id| value.digests.apps.get(*id) != self.apps.apps.get(*id))
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Some(if ids.is_empty() {
+                            "插件配置或应用 KV 摘要变化".into()
+                        } else {
+                            format!("插件数据摘要变化：{ids}")
+                        })
+                    }
+                    None => Some("应用数据无可比基准，先备份一次".into()),
+                }
+            }
+        }
     }
 }
 
@@ -176,6 +272,8 @@ impl BackupRevision {
 pub(crate) struct TelegramBackupRecord {
     pub name: String,
     pub messages: Vec<StoredMessage>,
+    #[serde(default)]
+    pub(crate) category: BackupCategory,
 }
 
 /// 远端历史与目标身份绑定；修改端点、桶或目录后不误删旧目标中的对象。
@@ -189,15 +287,27 @@ struct RemoteHistory {
 
 pub async fn last_times(db: &Db) -> AppResult<BackupLastTimes> {
     let mut result = BackupLastTimes {
-        telegram: setting_i64(db, Destination::Telegram.last_key()).await?,
-        webdav: setting_i64(db, Destination::Webdav.last_key()).await?,
-        s3: setting_i64(db, Destination::S3.last_key()).await?,
+        telegram: latest_time(db, Destination::Telegram).await?,
+        webdav: latest_time(db, Destination::Webdav).await?,
+        s3: latest_time(db, Destination::S3).await?,
     };
     // 老版本只有一个时间键，且唯一渠道就是 Telegram。
     if result.telegram.is_none() && result.webdav.is_none() && result.s3.is_none() {
         result.telegram = setting_i64(db, LEGACY_LAST_KEY).await?;
     }
     Ok(result)
+}
+
+async fn latest_time(db: &Db, destination: Destination) -> AppResult<Option<i64>> {
+    let mut latest = None;
+    for category in [
+        BackupCategory::Full,
+        BackupCategory::Main,
+        BackupCategory::Apps,
+    ] {
+        latest = latest.max(setting_i64(db, destination.last_key(category)).await?);
+    }
+    Ok(latest)
 }
 
 async fn setting_i64(db: &Db, key: &str) -> AppResult<Option<i64>> {
@@ -210,7 +320,14 @@ async fn setting_i64(db: &Db, key: &str) -> AppResult<Option<i64>> {
 /// 管理端手动触发：对当前所有已启用渠道执行一次备份。
 pub async fn backup_now(vfs: &Vfs, runtime: &Runtime) -> AppResult<BackupOutcome> {
     let extras = crate::extras::load(&vfs.db).await?;
-    backup_selected(vfs, runtime, &extras, Selection::enabled(&extras)).await
+    backup_selected(
+        vfs,
+        runtime,
+        &extras,
+        Selection::enabled(&extras),
+        BackupCategory::Full,
+    )
+    .await
 }
 
 /// 本地下载使用明文归档；下载结束后删除私有暂存，不受远端备份加密设置影响。
@@ -219,7 +336,7 @@ pub(crate) async fn download(vfs: &Vfs, runtime: &Runtime) -> AppResult<axum::re
     let _guard = BACKUP_LOCK
         .try_lock()
         .map_err(|_| AppError::Conflict("备份或恢复任务正在运行".into()))?;
-    let snapshot = Box::pin(create_snapshot(vfs, runtime, None)).await?;
+    let snapshot = Box::pin(create_snapshot(vfs, runtime, None, BackupCategory::Full)).await?;
     let file = tokio::fs::File::open(&snapshot.path).await?;
     let len = snapshot.len;
     let name = snapshot.name.clone();
@@ -254,36 +371,62 @@ pub async fn automatic_if_due(
         ));
     }
     let now = now_ts();
-    let last = last_times(&vfs.db).await?;
-    let due = |value: Option<i64>| {
-        value
-            .map(|timestamp| now.saturating_sub(timestamp) >= BACKUP_INTERVAL_SECS)
-            .unwrap_or(true)
-    };
-    let mut selection = Selection {
-        telegram: extras.backup_telegram_enabled && due(last.telegram),
-        webdav: extras.backup_webdav_enabled && due(last.webdav),
-        s3: extras.backup_s3_enabled && due(last.s3),
-    };
-    if !selection.any() {
+    let mut candidates = Vec::new();
+    for category in [BackupCategory::Main, BackupCategory::Apps] {
+        let mut selection = Selection::default();
+        for (selected, destination, enabled) in [
+            (
+                &mut selection.telegram,
+                Destination::Telegram,
+                extras.backup_telegram_enabled,
+            ),
+            (
+                &mut selection.webdav,
+                Destination::Webdav,
+                extras.backup_webdav_enabled,
+            ),
+            (&mut selection.s3, Destination::S3, extras.backup_s3_enabled),
+        ] {
+            if !enabled {
+                continue;
+            }
+            let timestamp = setting_i64(&vfs.db, destination.last_key(category)).await?;
+            let due = timestamp
+                .map(|value| now.saturating_sub(value) >= BACKUP_INTERVAL_SECS)
+                .unwrap_or(true);
+            if !due {
+                continue;
+            }
+            *selected = true;
+        }
+        if selection.any() {
+            candidates.push((category, selection));
+        }
+    }
+    if candidates.is_empty() {
         return Ok(None);
     }
-    if extras.backup_skip_if_unchanged {
-        // 主库修订号排除运行噪声；应用 schema 由应用管理，另比对一致快照摘要。
-        // 不能仅因应用库存在就判为变化，也不能只比较主库而漏掉应用的 WAL 写入。
-        let revision = vfs.db.data_revision().await?;
-        // 在线快照 future 含大缓冲区，装箱避免维护任务栈上累积。
-        let apps_digest = Box::pin(crate::apps::archive::database_digest(
-            &vfs.db,
-            &runtime.env.db_path,
-        ))
-        .await
-        .map_err(AppError::from)?;
-        let current = BackupRevision {
-            revision,
-            apps: apps_digest,
+
+    let category_revisions = vfs.db.backup_category_revisions().await?;
+
+    let mut results = Vec::new();
+    for (category, mut selection) in candidates {
+        let (main_revision, app_revision) = category_revisions;
+        let apps = if category == BackupCategory::Apps {
+            Box::pin(crate::apps::archive::database_digest(
+                &vfs.db,
+                &runtime.env.db_path,
+            ))
+            .await
+            .map_err(AppError::from)?
+        } else {
+            crate::apps::archive::DatabaseDigests::default()
         };
-        // 基准仍使用被触发器排除的渠道独立键；缺失或不一致则必须先成功备份。
+        let current = BackupRevision {
+            revision: main_revision,
+            apps,
+            app_revision,
+        };
         for (selected, destination) in [
             (&mut selection.telegram, Destination::Telegram),
             (&mut selection.webdav, Destination::Webdav),
@@ -292,26 +435,50 @@ pub async fn automatic_if_due(
             if !*selected {
                 continue;
             }
-            let baseline = vfs.db.setting_get(destination.revision_key()).await?;
-            let Some(reason) = current.change_reason(baseline.as_deref()) else {
+            let baseline = vfs
+                .db
+                .setting_get(destination.revision_key(category))
+                .await?;
+            let Some(reason) = current.category_change_reason(category, baseline.as_deref()) else {
                 *selected = false;
                 continue;
             };
-            let message = format!("数据库自动备份（{}）：{reason}", destination.label());
+            let message = format!(
+                "数据库自动备份（{}·{}）：{reason}",
+                category.label(),
+                destination.label()
+            );
             tracing::info!("{message}");
             if let Err(error) = vfs.db.append_backend_log("info", "备份", &message).await {
                 tracing::warn!("记录备份日志失败: {error}");
             }
         }
+        if selection.any() {
+            results.push((
+                category,
+                backup_selected(vfs, runtime, extras, selection, category).await?,
+            ));
+        }
     }
-    if !selection.any() {
+    if results.is_empty() {
         return Ok(None);
     }
-
-    let outcome = backup_selected(vfs, runtime, extras, selection).await?;
-    if outcome.failed > 0 {
-        let failed = outcome
-            .destinations
+    let mut destinations = Vec::new();
+    let mut names = Vec::new();
+    let mut parts = 1;
+    for (category, result) in results {
+        names.push(result.name.clone());
+        parts = result.parts;
+        for mut destination in result.destinations {
+            destination.label = format!("{}·{}", destination.label, category.label());
+            destination.category = Some(category.label().into());
+            destinations.push(destination);
+        }
+    }
+    let succeeded = destinations.iter().filter(|item| item.ok).count();
+    let failed = destinations.len() - succeeded;
+    if failed > 0 {
+        let failed_items = destinations
             .iter()
             .filter(|item| !item.ok)
             .map(|item| {
@@ -324,10 +491,27 @@ pub async fn automatic_if_due(
             .collect::<Vec<_>>()
             .join("；");
         return Err(AppError::Internal(anyhow::anyhow!(
-            "数据库自动备份部分失败，下一轮只重试失败渠道：{failed}"
+            "数据库自动备份部分失败，下一轮只重试失败类别和渠道：{failed_items}"
         )));
     }
-    Ok(Some(outcome))
+    Ok(Some(BackupOutcome {
+        ok: true,
+        name: names.join(" + "),
+        parts,
+        succeeded,
+        failed,
+        destinations,
+    }))
+}
+
+impl BackupCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Full => "全量",
+            Self::Main => "主库",
+            Self::Apps => "插件数据",
+        }
+    }
 }
 
 async fn backup_selected(
@@ -335,6 +519,7 @@ async fn backup_selected(
     runtime: &Runtime,
     extras: &Extras,
     selection: Selection,
+    category: BackupCategory,
 ) -> AppResult<BackupOutcome> {
     if !selection.any() {
         return Err(AppError::BadRequest("请至少启用一个数据库备份渠道".into()));
@@ -344,7 +529,7 @@ async fn backup_selected(
         .try_lock()
         .map_err(|_| AppError::Conflict("备份或恢复任务正在运行".into()))?;
     vfs.db.require_background_enabled()?;
-    let snapshot = Box::pin(create_snapshot(vfs, runtime, Some(extras))).await?;
+    let snapshot = Box::pin(create_snapshot(vfs, runtime, Some(extras), category)).await?;
     let proxy = runtime.current().proxy.clone();
     let _proxy_snapshot = crate::proxy::ProxySnapshot::new(proxy.clone())?;
 
@@ -399,6 +584,7 @@ async fn backup_selected(
                 destinations.push(DestinationOutcome {
                     kind: destination.kind().into(),
                     label: destination.label().into(),
+                    category: None,
                     ok: true,
                     parts: (destination == Destination::Telegram).then_some(parts),
                     error: None,
@@ -410,6 +596,7 @@ async fn backup_selected(
                 destinations.push(DestinationOutcome {
                     kind: destination.kind().into(),
                     label: destination.label().into(),
+                    category: None,
                     ok: false,
                     parts: None,
                     error: Some(summary),
@@ -451,10 +638,11 @@ async fn create_snapshot(
     vfs: &Vfs,
     runtime: &Runtime,
     remote: Option<&Extras>,
+    category: BackupCategory,
 ) -> AppResult<Snapshot> {
     let cfg = runtime.current();
     // 在 VACUUM INTO 之前读修订号：这是本快照覆盖的数据状态。
-    let revision = vfs.db.data_revision().await?;
+    let (revision, app_revision) = vfs.db.backup_category_revisions().await?;
     let temp_dir = tempfile::Builder::new()
         .prefix("tgdrive-backup-")
         .tempdir_in(&cfg.tmp_dir)?;
@@ -469,12 +657,37 @@ async fn create_snapshot(
         prepare_inbox_snapshot(path_str).await?;
     }
     let path = temp_dir.path().join("snapshot.tar");
-    let apps_digest = crate::apps::archive::create(&vfs.db, &runtime.env.db_path, &main, &path)
-        .await
-        .map_err(crate::error::AppError::from)?;
-    tokio::fs::remove_file(&main).await?;
+    let apps_digest = match category {
+        BackupCategory::Full => {
+            crate::apps::archive::create(&vfs.db, &runtime.env.db_path, &main, &path)
+                .await
+                .map_err(crate::error::AppError::from)?
+        }
+        BackupCategory::Main => {
+            crate::apps::archive::scrub_main_snapshot(&main)
+                .await
+                .map_err(crate::error::AppError::from)?;
+            crate::apps::archive::create_main(&main, &path)
+                .await
+                .map_err(crate::error::AppError::from)?;
+            crate::apps::archive::DatabaseDigests::default()
+        }
+        BackupCategory::Apps => {
+            let digest =
+                crate::apps::archive::create_apps(&vfs.db, &runtime.env.db_path, &main, &path)
+                    .await
+                    .map_err(crate::error::AppError::from)?;
+            tokio::fs::remove_file(&main).await?;
+            digest
+        }
+    };
     let ts = now_ts();
-    let mut name = format!("tgdrive-backup-{}.tar", fmt_compact_utc8(ts));
+    let prefix = match category {
+        BackupCategory::Full => "tgdrive-backup",
+        BackupCategory::Main => "tgdrive-host-backup",
+        BackupCategory::Apps => "tgdrive-apps-backup",
+    };
+    let mut name = format!("{prefix}-{}.tar", fmt_compact_utc8(ts));
     let path = if let Some(extras) =
         remote.filter(|extras| !extras.backup_encryption_password.is_empty())
     {
@@ -499,9 +712,11 @@ async fn create_snapshot(
         len,
         name,
         ts,
+        category,
         revision: BackupRevision {
             revision,
             apps: apps_digest,
+            app_revision,
         },
     })
 }
@@ -657,12 +872,27 @@ pub(crate) async fn prepare_inbox_snapshot(path: &str) -> AppResult<()> {
 }
 
 async fn mark_success(db: &Db, destination: Destination, snapshot: &Snapshot) -> AppResult<()> {
-    // 基准取实际归档的主库修订号和应用库摘要，不取上传完成时可能已变化的在线数据。
-    let revision = serde_json::to_string(&snapshot.revision).map_err(anyhow::Error::from)?;
-    db.setting_set(destination.revision_key(), &revision)
+    // 各类别独立记录数据基准与成功时间，失败或变化不会拖累另一类别。
+    let revision = match snapshot.category {
+        BackupCategory::Full => {
+            serde_json::to_string(&snapshot.revision).map_err(anyhow::Error::from)?
+        }
+        BackupCategory::Main => {
+            serde_json::to_string(&snapshot.revision.revision).map_err(anyhow::Error::from)?
+        }
+        BackupCategory::Apps => serde_json::to_string(&AppsRevision {
+            revision: snapshot.revision.app_revision,
+            digests: snapshot.revision.apps.clone(),
+        })
+        .map_err(anyhow::Error::from)?,
+    };
+    db.setting_set(destination.revision_key(snapshot.category), &revision)
         .await?;
-    db.setting_set(destination.last_key(), &snapshot.ts.to_string())
-        .await
+    db.setting_set(
+        destination.last_key(snapshot.category),
+        &snapshot.ts.to_string(),
+    )
+    .await
 }
 
 // ---------- Telegram ----------
@@ -705,6 +935,7 @@ async fn backup_telegram(
             part_index,
             part_count,
             snapshot.name.ends_with(ENCRYPTED_SUFFIX),
+            snapshot.category,
         );
         let body = UploadBody::TempFile {
             file: body_file,
@@ -735,12 +966,26 @@ async fn backup_telegram(
             return Err(error);
         }
     };
-    let remove_count = history.len().saturating_add(1).saturating_sub(BACKUP_KEEP);
-    let expired: Vec<TelegramBackupRecord> = history.drain(..remove_count).collect();
     history.push(TelegramBackupRecord {
         name: snapshot.name.clone(),
         messages: uploaded.clone(),
+        category: snapshot.category,
     });
+    let category_count = history
+        .iter()
+        .filter(|record| record.category == snapshot.category)
+        .count();
+    let remove_count = category_count.saturating_sub(BACKUP_KEEP);
+    let mut expired = Vec::new();
+    let mut retained = Vec::with_capacity(history.len());
+    for record in history.drain(..) {
+        if record.category == snapshot.category && expired.len() < remove_count {
+            expired.push(record);
+        } else {
+            retained.push(record);
+        }
+    }
+    history = retained;
     let serialized =
         serde_json::to_string(&history).map_err(|error| AppError::Internal(error.into()))?;
     if let Err(error) = vfs.db.setting_set(TELEGRAM_HISTORY_KEY, &serialized).await {
@@ -796,17 +1041,27 @@ fn backup_part_filename(base: &str, part_index: u64, part_count: u64) -> String 
     }
 }
 
-fn backup_part_caption(part_index: u64, part_count: u64, encrypted: bool) -> String {
+fn backup_part_caption(
+    part_index: u64,
+    part_count: u64,
+    encrypted: bool,
+    category: BackupCategory,
+) -> String {
+    let data_kind = match category {
+        BackupCategory::Full => "数据库",
+        BackupCategory::Main => "主库",
+        BackupCategory::Apps => "插件数据",
+    };
     let note = if encrypted {
         "，已用备份密码加密"
     } else {
         ""
     };
     if part_count == 1 {
-        format!("tgdrive 数据库备份（含配置与文件索引{note}，请勿删除最近几份）")
+        format!("tgdrive {data_kind}备份（{note}请勿删除最近几份）")
     } else {
         format!(
-            "tgdrive 数据库备份分块 {}/{}（按文件名顺序二进制合并后恢复{note}）",
+            "tgdrive {data_kind}备份分块 {}/{}（按文件名顺序二进制合并后恢复{note}）",
             part_index + 1,
             part_count
         )
@@ -830,6 +1085,7 @@ pub(crate) async fn load_telegram_history(db: &Db) -> AppResult<Vec<TelegramBack
         .map(|message| TelegramBackupRecord {
             name: "旧版数据库备份".into(),
             messages: vec![message],
+            category: BackupCategory::Full,
         })
         .collect())
 }
@@ -854,6 +1110,11 @@ async fn backup_webdav(
     snapshot: &Snapshot,
     proxy: &crate::proxy::ProxyConfig,
 ) -> AppResult<()> {
+    let history_key = match snapshot.category {
+        BackupCategory::Full => WEBDAV_HISTORY_KEY,
+        BackupCategory::Main => "extra.backup_webdav_main_history",
+        BackupCategory::Apps => "extra.backup_webdav_apps_history",
+    };
     let client = backup_http_client(proxy)?;
     let url = webdav_object_url(&extras.backup_webdav_url, &snapshot.name)?;
     let file = tokio::fs::File::open(&snapshot.path).await?;
@@ -880,15 +1141,14 @@ async fn backup_webdav(
     }
 
     let identity = webdav_identity(extras);
-    let pending =
-        match update_remote_history(db, WEBDAV_HISTORY_KEY, &identity, &snapshot.name).await {
-            Ok(pending) => pending,
-            Err(error) => {
-                tracing::warn!("保存 WebDAV 备份历史失败，将尝试移除刚上传的文件：{error}");
-                let _ = delete_webdav(&client, extras, &snapshot.name).await;
-                return Err(error);
-            }
-        };
+    let pending = match update_remote_history(db, history_key, &identity, &snapshot.name).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!("保存 WebDAV 备份历史失败，将尝试移除刚上传的文件：{error}");
+            let _ = delete_webdav(&client, extras, &snapshot.name).await;
+            return Err(error);
+        }
+    };
     let mut failed_cleanup = Vec::new();
     for name in pending {
         if let Err(error) = delete_webdav(&client, extras, &name).await {
@@ -896,9 +1156,7 @@ async fn backup_webdav(
             failed_cleanup.push(name);
         }
     }
-    if let Err(error) =
-        finish_remote_cleanup(db, WEBDAV_HISTORY_KEY, &identity, failed_cleanup).await
-    {
+    if let Err(error) = finish_remote_cleanup(db, history_key, &identity, failed_cleanup).await {
         // 第一次保存的历史仍保留完整待删队列，下次会安全地重复 DELETE。
         tracing::warn!("更新 WebDAV 待删备份队列失败，下次将重新清理：{error}");
     }
@@ -956,6 +1214,11 @@ async fn backup_s3(
     snapshot: &Snapshot,
     proxy: &crate::proxy::ProxyConfig,
 ) -> AppResult<()> {
+    let history_key = match snapshot.category {
+        BackupCategory::Full => S3_HISTORY_KEY,
+        BackupCategory::Main => "extra.backup_s3_main_history",
+        BackupCategory::Apps => "extra.backup_s3_apps_history",
+    };
     let client = backup_http_client(proxy)?;
     let key = s3_object_key(&extras.backup_s3_prefix, &snapshot.name);
     let url = s3_object_url(extras, &key)?;
@@ -979,7 +1242,7 @@ async fn backup_s3(
     }
 
     let identity = s3_identity(extras);
-    let pending = match update_remote_history(db, S3_HISTORY_KEY, &identity, &key).await {
+    let pending = match update_remote_history(db, history_key, &identity, &key).await {
         Ok(pending) => pending,
         Err(error) => {
             tracing::warn!("保存 S3 备份历史失败，将尝试移除刚上传的对象：{error}");
@@ -994,7 +1257,7 @@ async fn backup_s3(
             failed_cleanup.push(expired_key);
         }
     }
-    if let Err(error) = finish_remote_cleanup(db, S3_HISTORY_KEY, &identity, failed_cleanup).await {
+    if let Err(error) = finish_remote_cleanup(db, history_key, &identity, failed_cleanup).await {
         tracing::warn!("更新 S3 待删备份队列失败，下次将重新清理：{error}");
     }
     mark_success(db, Destination::S3, snapshot).await
@@ -1363,6 +1626,7 @@ mod tests {
         let current = BackupRevision {
             revision: 3,
             apps: Default::default(),
+            app_revision: 0,
         };
         for baseline in [None, Some("3"), Some("3:old-digest"), Some("invalid")] {
             assert_eq!(
@@ -1422,9 +1686,11 @@ mod tests {
             len: data.len() as u64,
             name: "tgdrive-backup-test.db".into(),
             ts: 1_786_492_800,
+            category: BackupCategory::Full,
             revision: BackupRevision {
                 revision: 0,
                 apps: Default::default(),
+                app_revision: 0,
             },
         }
     }
@@ -1433,7 +1699,6 @@ mod tests {
         Extras {
             trash_retention_days: 30,
             backup_auto: true,
-            backup_skip_if_unchanged: false,
             backup_chunk_size: crate::extras::DEFAULT_BACKUP_CHUNK_SIZE,
             backup_telegram_enabled: false,
             backup_webdav_enabled: false,
@@ -1747,7 +2012,7 @@ mod tests {
             assert_eq!(requests[0].body, b"sqlite snapshot");
         }
         assert_eq!(
-            setting_i64(&db, Destination::Webdav.last_key())
+            setting_i64(&db, Destination::Webdav.last_key(BackupCategory::Full))
                 .await
                 .unwrap(),
             Some(snapshot.ts)
@@ -1793,7 +2058,9 @@ mod tests {
             assert_eq!(requests[0].body, b"sqlite snapshot");
         }
         assert_eq!(
-            setting_i64(&db, Destination::S3.last_key()).await.unwrap(),
+            setting_i64(&db, Destination::S3.last_key(BackupCategory::Full))
+                .await
+                .unwrap(),
             Some(snapshot.ts)
         );
     }
@@ -1942,7 +2209,7 @@ mod tests {
 
         // 成功渠道记录了基准；失败渠道不记录，重试轮不会被 skip 阻断。
         let baseline: BackupRevision = serde_json::from_str(
-            &db.setting_get(Destination::Webdav.revision_key())
+            &db.setting_get(Destination::Webdav.revision_key(BackupCategory::Full))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -1950,7 +2217,7 @@ mod tests {
         .unwrap();
         assert_eq!(baseline.revision, 0);
         assert_eq!(
-            db.setting_get(Destination::S3.revision_key())
+            db.setting_get(Destination::S3.revision_key(BackupCategory::Full))
                 .await
                 .unwrap(),
             None,

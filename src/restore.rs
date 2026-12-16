@@ -98,6 +98,13 @@ pub async fn restore_file(
     env: &crate::config::Config,
     source: &std::path::Path,
 ) -> anyhow::Result<()> {
+    Box::pin(restore_file_inner(env, source)).await
+}
+
+async fn restore_file_inner(
+    env: &crate::config::Config,
+    source: &std::path::Path,
+) -> anyhow::Result<()> {
     require_cli_idle(&env.db_path, false)?;
     let metadata = std::fs::symlink_metadata(source)?;
     anyhow::ensure!(
@@ -113,10 +120,24 @@ pub async fn restore_file(
     let main = staging.path().join("host.db");
     let apps = staging.path().join("apps");
     let archive = crate::apps::archive::extract(source, &main, &apps).await?;
+    if archive == crate::apps::archive::ArchiveKind::Apps {
+        let live = Db::open(&env.db_path).await?;
+        live.vacuum_into(
+            main.to_str()
+                .ok_or_else(|| anyhow::anyhow!("临时数据库路径无效"))?,
+        )
+        .await?;
+        live.close().await;
+        crate::apps::archive::validate_apps_against_host(&main, &apps).await?;
+    } else if archive == crate::apps::archive::ArchiveKind::Main {
+        let live = Db::open(&env.db_path).await?;
+        crate::apps::archive::prepare_main_restore(&apps, &main, &live).await?;
+        live.close().await;
+    }
     let (files, directories) = storage::validate_candidate(&main).await?;
     let candidate = root.join("candidate.db");
     storage::install_copy(&main, &candidate)?;
-    if archive {
+    if archive != crate::apps::archive::ArchiveKind::LegacyMain {
         let output = root.join("candidate-apps");
         std::fs::create_dir(&output)?;
         for entry in std::fs::read_dir(&apps)? {
@@ -169,7 +190,7 @@ pub async fn restore_file(
             ..Default::default()
         },
         stage: "pending".into(),
-        digest: Some(storage::candidate_digest(&root).await?),
+        digest: Some(Box::pin(storage::candidate_digest(&root)).await?),
         updated: now_ts(),
         previous_safe_mode: previous.status.safe_mode,
     };
@@ -256,7 +277,9 @@ impl RestoreManager {
         drop(inner);
         let manager = self.clone();
         tokio::spawn(async move {
-            let result = manager.download_candidate(source, req.password).await;
+            let result = manager
+                .download_candidate_with_db(source, req.password, state.vfs.db.clone())
+                .await;
             let mut inner = manager.inner.lock().await;
             match result {
                 Ok((summary, digest, warnings)) if !manager.cancelled.load(Ordering::Acquire) => {
@@ -338,12 +361,12 @@ impl RestoreManager {
             return Err(AppError::Conflict("候选不再可确认，请重新准备".into()));
         }
         let candidate = self.root.join("candidate.db");
-        let digest = storage::candidate_digest(&self.root).await?;
+        let digest = Box::pin(storage::candidate_digest(&self.root)).await?;
         if inner.journal.digest.as_deref() != Some(&digest) {
             return Err(bad("候选摘要不一致，请重新准备"));
         }
         let warnings = storage::preserve_settings(&candidate, state).await?;
-        let digest = storage::candidate_digest(&self.root).await?;
+        let digest = Box::pin(storage::candidate_digest(&self.root)).await?;
         let mut journal = inner.journal.clone();
         journal.status.warnings.extend(warnings);
         journal.digest = Some(digest);
@@ -384,10 +407,30 @@ impl RestoreManager {
         Ok(inner.journal.status.clone())
     }
 
+    #[cfg(test)]
     async fn download_candidate(
         &self,
         source: Source,
         password: Option<String>,
+    ) -> anyhow::Result<(Summary, String, Vec<String>)> {
+        self.download_candidate_inner(source, password, None).await
+    }
+
+    async fn download_candidate_with_db(
+        &self,
+        source: Source,
+        password: Option<String>,
+        live_db: Db,
+    ) -> anyhow::Result<(Summary, String, Vec<String>)> {
+        self.download_candidate_inner(source, password, Some(live_db))
+            .await
+    }
+
+    async fn download_candidate_inner(
+        &self,
+        source: Source,
+        password: Option<String>,
+        live_db: Option<Db>,
     ) -> anyhow::Result<(Summary, String, Vec<String>)> {
         let deadline = tokio::time::Instant::now() + TASK_TIME;
         let temp = tempfile::Builder::new()
@@ -489,12 +532,27 @@ impl RestoreManager {
         let main = temp.path().join("host.db");
         let app_files = temp.path().join("apps");
         let archive = crate::apps::archive::extract(&plain, &main, &app_files).await?;
+        if archive == crate::apps::archive::ArchiveKind::Apps {
+            let live_db =
+                live_db.ok_or_else(|| anyhow::anyhow!("插件数据备份恢复需要当前应用安装状态"))?;
+            live_db
+                .vacuum_into(
+                    main.to_str()
+                        .ok_or_else(|| anyhow::anyhow!("临时数据库路径无效"))?,
+                )
+                .await?;
+            crate::apps::archive::validate_apps_against_host(&main, &app_files).await?;
+        } else if archive == crate::apps::archive::ArchiveKind::Main {
+            let live_db = live_db
+                .ok_or_else(|| anyhow::anyhow!("主库备份恢复需要当前插件数据以保持应用状态一致"))?;
+            crate::apps::archive::prepare_main_restore(&app_files, &main, &live_db).await?;
+        }
         let (files, directories) = storage::validate_candidate(&main).await?;
         self.check_cancel(deadline)?;
         let bytes = tokio::fs::metadata(&plain).await?.len();
         let candidate = self.root.join("candidate.db");
         storage::install_copy(&main, &candidate)?;
-        if archive {
+        if archive != crate::apps::archive::ArchiveKind::LegacyMain {
             let destination = self.root.join("candidate-apps");
             std::fs::create_dir(&destination)?;
             for entry in std::fs::read_dir(&app_files)? {
@@ -502,7 +560,7 @@ impl RestoreManager {
                 storage::install_copy(&entry.path(), &destination.join(entry.file_name()))?;
             }
         }
-        let digest = storage::candidate_digest(&self.root).await?;
+        let digest = Box::pin(storage::candidate_digest(&self.root)).await?;
         // 清理告警已加入任务状态，不在成功路径重复加入。
         Ok((
             Summary {

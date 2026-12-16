@@ -4,12 +4,21 @@ use super::Db;
 use crate::error::AppResult;
 
 impl Db {
+    #[cfg(test)]
     pub async fn data_revision(&self) -> AppResult<i64> {
         Ok(
             sqlx::query_scalar("SELECT revision FROM data_revision WHERE id = 1")
                 .fetch_one(&self.pool)
                 .await?,
         )
+    }
+
+    pub async fn backup_category_revisions(&self) -> AppResult<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT main_revision,apps_revision FROM backup_category_revisions WHERE id=1",
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 }
 
@@ -141,5 +150,42 @@ mod tests {
         db.delete_node(id).await.unwrap();
         expected += 2;
         assert_eq!(db.data_revision().await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn backup_category_revisions_track_main_and_plugin_data_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Db::open(
+            directory
+                .path()
+                .join("backup-categories.db")
+                .to_str()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let initial = db.backup_category_revisions().await.unwrap();
+
+        db.setting_set("cfg.chat_id", "-100123").await.unwrap();
+        let after_main_setting = db.backup_category_revisions().await.unwrap();
+        assert_eq!(after_main_setting.0, initial.0 + 1);
+        assert_eq!(after_main_setting.1, initial.1);
+
+        sqlx::query("INSERT INTO app_kv(app_id,key,value,revision,updated_at,bytes) VALUES('sample-app','state','{}','revision',1,7)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let after_plugin_kv = db.backup_category_revisions().await.unwrap();
+        assert_eq!(after_plugin_kv.0, after_main_setting.0);
+        assert_eq!(after_plugin_kv.1, after_main_setting.1 + 1);
+
+        db.setting_set("extra.backup_s3_apps_last_ts", "1")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.backup_category_revisions().await.unwrap(),
+            after_plugin_kv
+        );
+        db.close().await;
     }
 }
